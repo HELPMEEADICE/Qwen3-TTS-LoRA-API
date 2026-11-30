@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from threading import Lock
 from typing import Iterable
 
+import torch
+
 from ..bundle_loader import BundleLoader
-from ..models import LoadedBundle, SynthesizedAudio
+from ..models import ContinuousAdvance, ContinuousAudioStep, ContinuousText, LoadedBundle, SynthesizedAudio
 from ..runtime_session import RuntimeSession
 from ..step_generator import generate_custom_voice_step_aware
 from ..streaming_generator import StreamingCustomVoiceGenerator
@@ -22,6 +25,7 @@ class NativeQwenSpeechBackend:
     def __init__(self, loaded_bundle: LoadedBundle) -> None:
         self.loaded_bundle = loaded_bundle
         self.qwen3tts = loaded_bundle.qwen3tts
+        self._model_lock = Lock()
         self.sample_rate = self._infer_sample_rate()
 
     def _infer_sample_rate(self) -> int:
@@ -45,13 +49,14 @@ class NativeQwenSpeechBackend:
         language: str = "Auto",
         instruct: str | None = None,
     ) -> SynthesizedAudio:
-        return generate_custom_voice_step_aware(
-            self.qwen3tts,
-            text=text,
-            language=language,
-            speaker=speaker,
-            instruct=instruct,
-        )
+        with self._model_lock:
+            return generate_custom_voice_step_aware(
+                self.qwen3tts,
+                text=text,
+                language=language,
+                speaker=speaker,
+                instruct=instruct,
+            )
 
     def stream_synthesize(
         self,
@@ -67,22 +72,70 @@ class NativeQwenSpeechBackend:
         crossfade_samples: int = 0,
         runtime_session_sync_mode: str = "chunk",
     ) -> Iterable[bytes]:
-        generator = StreamingCustomVoiceGenerator(
-            self.qwen3tts,
-            text=text,
-            language=language,
-            speaker=speaker,
-            instruct=instruct,
-            runtime_session=runtime_session,
-            chunk_steps=chunk_steps,
-            left_context_steps=left_context_steps,
-            first_chunk_steps=first_chunk_steps,
-            crossfade_samples=crossfade_samples,
-            runtime_session_sync_mode=runtime_session_sync_mode,
-        )
-        for chunk in generator.iter_audio_chunks():
-            if chunk:
-                yield chunk
+        with self._model_lock, torch.inference_mode():
+            generator = StreamingCustomVoiceGenerator(
+                self.qwen3tts,
+                text=text,
+                language=language,
+                speaker=speaker,
+                instruct=instruct,
+                runtime_session=runtime_session,
+                chunk_steps=chunk_steps,
+                left_context_steps=left_context_steps,
+                first_chunk_steps=first_chunk_steps,
+                crossfade_samples=crossfade_samples,
+                runtime_session_sync_mode=runtime_session_sync_mode,
+            )
+        while not generator.state.finished:
+            with self._model_lock, torch.inference_mode():
+                chunk = generator.step()
+            if chunk and chunk.audio_bytes:
+                yield chunk.audio_bytes
+
+    def continuous_synthesis(
+        self,
+        *,
+        speaker: str,
+        language: str,
+        instruct: str | None,
+        chunk_steps: int,
+        left_context_steps: int,
+        first_chunk_steps: int | None,
+        crossfade_samples: int,
+    ) -> ContinuousAdvance:
+        generator: StreamingCustomVoiceGenerator | None = None
+
+        def advance(source: ContinuousText | None) -> ContinuousAudioStep:
+            nonlocal generator
+            with self._model_lock, torch.inference_mode():
+                if source is not None:
+                    if generator is not None:
+                        generator.update_input(source)
+                    elif source.text.strip():
+                        generator = StreamingCustomVoiceGenerator.start_continuous(
+                            self.qwen3tts,
+                            source,
+                            speaker=speaker,
+                            language=language,
+                            instruct=instruct,
+                            chunk_steps=chunk_steps,
+                            left_context_steps=left_context_steps,
+                            first_chunk_steps=first_chunk_steps,
+                            crossfade_samples=crossfade_samples,
+                        )
+                if generator is None:
+                    if source is not None and source.finished:
+                        return ContinuousAudioStep(finish_reason="empty")
+                    return ContinuousAudioStep(needs_input=True)
+
+                chunk = generator.step()
+                return ContinuousAudioStep(
+                    audio_bytes=chunk.audio_bytes if chunk else b"",
+                    needs_input=generator.needs_input,
+                    finish_reason=generator.metrics.finish_reason,
+                )
+
+        return advance
 
 
 def load_native_backend(

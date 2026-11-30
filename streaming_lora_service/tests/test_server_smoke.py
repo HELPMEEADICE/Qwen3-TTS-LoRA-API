@@ -68,10 +68,12 @@ class ServerSmokeTests(unittest.TestCase):
         response = client.get("/healthz")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
+        self.assertIs(response.json()["capabilities"]["continuous_text_to_audio"], False)
 
         with client.websocket_connect("/api-ws/v1/realtime") as websocket:
             created = websocket.receive_json()
             self.assertEqual(created["type"], "session.created")
+            self.assertIs(created["session"]["capabilities"]["continuous_text_to_audio"], False)
 
             websocket.send_json(
                 {

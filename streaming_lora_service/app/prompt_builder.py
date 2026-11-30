@@ -5,6 +5,8 @@ from typing import Any
 
 import torch
 
+from .models import ContinuousText
+
 
 @dataclass(frozen=True)
 class TalkerSamplingConfig:
@@ -35,6 +37,31 @@ class CustomVoiceTalkerPrompt:
 
 class PromptBuilderError(RuntimeError):
     """Raised when a custom-voice talker prompt cannot be prepared."""
+
+
+def tokenize_continuous_text(qwen3tts: Any, source: ContinuousText) -> tuple[list[int], int]:
+    """Encode the usual assistant prompt and find its immutable body token prefix."""
+    tokenizer = qwen3tts.processor.tokenizer
+    wrapped = qwen3tts._build_assistant_text(source.text)
+    encoded = tokenizer(wrapped, return_offsets_mapping=True)
+    ids = encoded.input_ids
+    if source.finished:
+        return ids, len(ids[3:-5])
+
+    # Qwen's BPE operates within pre-tokenizer pieces. The final piece may grow
+    # when text arrives, including a punctuation run or an unfinished word.
+    pieces = tokenizer.backend_tokenizer.pre_tokenizer.pre_tokenize_str(source.text)
+    if len(pieces) < 2:
+        return ids, 0
+    safe_end = pieces[-2][1][1]
+
+    body_start = len(qwen3tts._build_assistant_text("").partition("<|im_end|>")[0])
+    token_count = 0
+    for _, end in encoded.offset_mapping[3:-5]:
+        if end > body_start + safe_end:
+            break
+        token_count += 1
+    return ids, token_count
 
 
 def build_talker_sampling_config(model: Any, merged_generate_kwargs: dict[str, Any]) -> TalkerSamplingConfig:
@@ -75,6 +102,8 @@ def build_custom_voice_talker_prompt(
     language: str = "Auto",
     instruct: str | None = None,
     non_streaming_mode: bool = False,
+    input_id: torch.Tensor | None = None,
+    include_text_eos: bool = True,
     **generate_kwargs: Any,
 ) -> CustomVoiceTalkerPrompt:
     if qwen3tts.model.tts_model_type != "custom_voice":
@@ -86,7 +115,8 @@ def build_custom_voice_talker_prompt(
     qwen3tts._validate_languages([language])
     qwen3tts._validate_speakers([speaker])
 
-    input_id = qwen3tts._tokenize_texts([qwen3tts._build_assistant_text(text)])[0]
+    if input_id is None:
+        input_id = qwen3tts._tokenize_texts([qwen3tts._build_assistant_text(text)])[0]
     instruct_id = None
     if instruct not in (None, ""):
         instruct_id = qwen3tts._tokenize_texts([qwen3tts._build_instruct_text(instruct)])[0]
@@ -177,13 +207,9 @@ def build_custom_voice_talker_prompt(
         trailing_text_hidden = tts_pad_embed
         talker_input_embed = torch.cat([talker_input_embed, text_embed, bos_embed], dim=1)
     else:
-        trailing_text_hidden = torch.cat(
-            (
-                talker.text_projection(talker.get_text_embeddings()(input_id[:, 4:-5])),
-                tts_eos_embed,
-            ),
-            dim=1,
-        )
+        trailing_text_hidden = talker.text_projection(talker.get_text_embeddings()(input_id[:, 4:-5]))
+        if include_text_eos:
+            trailing_text_hidden = torch.cat((trailing_text_hidden, tts_eos_embed), dim=1)
 
     talker_input_parts.append(talker_input_embed)
     talker_input_embeds = torch.cat(talker_input_parts, dim=1)

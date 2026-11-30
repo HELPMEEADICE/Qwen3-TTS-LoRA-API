@@ -101,6 +101,8 @@ class IncrementalAudioDecoder:
 
         plan = self.plan(total_steps, force=force, finished=finished)
         if plan is None:
+            if finished and self._pending_crossfade_tail:
+                return self._apply_crossfade(b"", channels=channels, finished=True)
             return None
 
         decoded = decode_fn(plan.start_step, plan.end_step)
@@ -131,6 +133,8 @@ class IncrementalAudioDecoder:
         total_steps = self.buffered_until_step
         plan = self.plan(total_steps, force=force, finished=finished)
         if plan is None:
+            if finished and self._pending_crossfade_tail:
+                return self._apply_crossfade(b"", channels=channels, finished=True)
             return None
 
         start_offset = plan.start_step - self.buffer_start_step

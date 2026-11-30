@@ -8,7 +8,8 @@ import torch
 
 from .audio_utils import float_audio_to_pcm16le_bytes
 from .incremental_decoder import IncrementalAudioDecoder, IncrementalDecoderConfig
-from .prompt_builder import build_custom_voice_talker_prompt
+from .models import ContinuousText
+from .prompt_builder import build_custom_voice_talker_prompt, tokenize_continuous_text
 from .runtime_session import RuntimeSession
 
 
@@ -57,6 +58,7 @@ class StreamingGenerationState:
     trailing_text_hidden: torch.Tensor
     tts_pad_embed: torch.Tensor
     next_logits: torch.Tensor
+    rope_deltas: torch.Tensor | None = None
     generated_code_buffer: torch.Tensor | None = None
     generated_code_count: int = 0
     generated_codes: list[torch.Tensor] = field(default_factory=list)
@@ -79,6 +81,8 @@ class StreamingCustomVoiceGenerator:
         first_chunk_steps: int | None = None,
         crossfade_samples: int = 0,
         runtime_session_sync_mode: str = "chunk",
+        continuous_tokens: list[int] | None = None,
+        input_finished: bool = True,
         **generate_kwargs: Any,
     ) -> None:
         self._created_at = time.perf_counter()
@@ -87,6 +91,8 @@ class StreamingCustomVoiceGenerator:
         self.speaker = speaker
         self.language = language
         self.instruct = instruct
+        self._input_finished = input_finished
+        self._text_ids = continuous_tokens[3:-5] if continuous_tokens is not None else None
         self.runtime_session = runtime_session if isinstance(runtime_session, RuntimeSession) else None
         self.runtime_session_sync_mode = self._normalize_runtime_session_sync_mode(runtime_session_sync_mode)
         prompt_started_at = time.perf_counter()
@@ -97,6 +103,8 @@ class StreamingCustomVoiceGenerator:
             language=language,
             instruct=instruct,
             non_streaming_mode=False,
+            input_id=torch.tensor([continuous_tokens], device=qwen3tts.device) if continuous_tokens is not None else None,
+            include_text_eos=input_finished,
             **generate_kwargs,
         )
         self.metrics = StreamingGenerationMetrics()
@@ -139,6 +147,40 @@ class StreamingCustomVoiceGenerator:
     @property
     def sample_rate(self) -> int:
         return self.prompt.sample_rate
+
+    @classmethod
+    def start_continuous(
+        cls, qwen3tts: Any, source: ContinuousText, **kwargs: Any
+    ) -> StreamingCustomVoiceGenerator | None:
+        ids, stable_count = tokenize_continuous_text(qwen3tts, source)
+        if not stable_count:
+            return None
+        tokens = ids[:3 + stable_count] + ids[-5:]
+        return cls(qwen3tts, text=source.text, continuous_tokens=tokens, input_finished=source.finished, **kwargs)
+
+    @property
+    def needs_input(self) -> bool:
+        # Feeding the pad before EOF would advance the KV past the next text token.
+        return not self._input_finished and self.state.generation_step >= self.state.trailing_text_hidden.shape[1]
+
+    def update_input(self, source: ContinuousText) -> None:
+        if self._text_ids is None or self._input_finished:
+            raise StreamingGenerationError("This generation no longer accepts text")
+
+        ids, stable_count = tokenize_continuous_text(self.qwen3tts, source)
+        new_ids = ids[3:3 + stable_count]
+        if new_ids[:len(self._text_ids)] != self._text_ids:
+            raise StreamingGenerationError("New input changed the stable text token prefix")
+        additions = new_ids[len(self._text_ids):]
+        if source.finished:
+            additions.append(self.qwen3tts.model.config.tts_eos_token_id)
+        if additions:
+            talker = self.qwen3tts.model.talker
+            input_ids = torch.tensor([additions], device=self.qwen3tts.device)
+            projected = talker.text_projection(talker.get_text_embeddings()(input_ids))
+            self.state.trailing_text_hidden = torch.cat((self.state.trailing_text_hidden, projected), dim=1)
+        self._text_ids = new_ids
+        self._input_finished = source.finished
 
     @staticmethod
     def _normalize_runtime_session_sync_mode(mode: str) -> str:
@@ -249,13 +291,13 @@ class StreamingCustomVoiceGenerator:
         return stored
 
     def iter_audio_chunks(self) -> Iterator[bytes]:
-        while not self.state.finished:
+        while not self.state.finished and not self.needs_input:
             chunk = self.step()
             if chunk is not None and chunk.audio_bytes:
                 yield chunk.audio_bytes
 
     def step(self) -> StreamingAudioChunk | None:
-        if self.state.finished:
+        if self.state.finished or self.needs_input:
             return None
 
         step_started_at = time.perf_counter()
@@ -361,6 +403,7 @@ class StreamingCustomVoiceGenerator:
             trailing_text_hidden=self._clone_reusable_tensor(outputs.trailing_text_hidden),
             tts_pad_embed=self._clone_reusable_tensor(outputs.tts_pad_embed),
             next_logits=self._prepare_next_token_logits(outputs.logits),
+            rope_deltas=getattr(talker, "rope_deltas", None),
             generated_code_buffer=None,
             generated_code_count=0,
         )
@@ -388,6 +431,7 @@ class StreamingCustomVoiceGenerator:
             trailing_text_hidden=state.trailing_text_hidden,
             tts_pad_embed=state.tts_pad_embed,
             next_logits=state.next_logits.to(dtype=torch.float32, copy=True),
+            rope_deltas=state.rope_deltas,
             generated_code_buffer=generated_code_buffer,
             generated_code_count=generated_code_count,
             generated_codes=generated_codes,
@@ -405,8 +449,11 @@ class StreamingCustomVoiceGenerator:
             device=next_token.device,
         )
         self._mark_compiler_step_begin()
+        talker = self.qwen3tts.model.talker
+        if hasattr(talker, "rope_deltas"):
+            talker.rope_deltas = self.state.rope_deltas
         with torch.inference_mode():
-            outputs = self.qwen3tts.model.talker(
+            outputs = talker(
                 input_ids=next_token,
                 attention_mask=next_attention_mask,
                 cache_position=cache_position,
@@ -493,6 +540,7 @@ class StreamingCustomVoiceGenerator:
             decoded_until_step=self.decoder.emitted_until_step,
             generation_finished=self.state.finished,
             incremental_decoder=self.decoder,
+            rope_deltas=self.state.rope_deltas,
             metrics=self._build_metrics_snapshot(),
         )
         sync_elapsed_ms = (time.perf_counter() - sync_started_at) * 1000.0
@@ -547,6 +595,10 @@ class StreamingCustomVoiceGenerator:
         processed = logits.to(dtype=torch.float32, copy=True)
         if self.prompt.sampling.suppress_tokens:
             processed[:, list(self.prompt.sampling.suppress_tokens)] = -torch.inf
+        if self._text_ids is not None and (
+            not self._input_finished or self.state.generation_step < self.state.trailing_text_hidden.shape[1]
+        ):
+            processed[:, self.prompt.sampling.eos_token_id] = -torch.inf
         self._apply_repetition_penalty(processed)
 
         if not self.prompt.sampling.do_sample or self.prompt.sampling.temperature <= 0:

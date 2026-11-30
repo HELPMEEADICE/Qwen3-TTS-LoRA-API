@@ -186,6 +186,7 @@ V1 暂不追求：
 - 支持 `session.update / input_text_buffer.append / input_text_buffer.commit / input_text_buffer.clear / session.finish`
 - 支持服务端 `input_text_buffer.cleared` 事件
 - 支持 `response.audio.delta / response.audio.done / response.done / session.finished`
+- Native 后端支持在同一个 WebSocket 响应中边收 LLM 文本、边返回 PCM。通过 `/healthz` 或 `session.created` 的 `capabilities.continuous_text_to_audio` 查看支持情况。在 `session.update` 中设置 `mode: "server_commit"` 和 `continuous: true` 启用。[调用时序与限制](docs/WEBSOCKET_PROTOCOL.md#llm-连续输入)
 - WebSocket Realtime V1 明确收敛为 **24kHz / mono / PCM16** 输出，`session.update` 中若传入不支持的 `response_format` / `sample_rate` 将直接返回 `error`
 - 提供 `/healthz` 与 `/v1/voices` 两个基础 HTTP 端点
 - 提供 HTTP TTS 路由：`/v1/tts`、`/v1/audio/speech`、`/api/v1/services/aigc/multimodal-generation/generation`
@@ -200,7 +201,7 @@ V1 暂不追求：
 - `runtime_session` 已可绑定真实生成状态，并持久保存 `past_key_values / past_hidden / generated_codes / incremental_decoder`，为后续跨 append/commit 复用打底；
 - `incremental_decoder` 已升级为 codec ring buffer + overlap decode 组合；
 - 默认 LoRA bundle 的真实端到端 TTFB / chunk 粒度指标已经记录，但**人工试听结论**仍需最终确认。
-- 当前 runtime session 的状态复用仍偏向**同一段文本生成中的恢复**；真正跨 `append/commit` 的 continuation 仍未宣称完成。
+- 连续输入模式在整个响应内保留同一个 Talker KV cache、codec 历史和增量解码器。缺少稳定文本时暂停推进，收到下一段或 `session.finish` 后继续。
 
 ## 2026-03-17 性能推进：非 attention 热路径第一轮落地
 

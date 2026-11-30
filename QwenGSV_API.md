@@ -2,6 +2,8 @@
 
 基于 FastAPI 的语音克隆 API，接口兼容 GPT-SoVITS 调用方式。
 
+需要在 LLM 持续输出时同时接收 PCM，可使用 [Qwen-compatible Realtime WebSocket 的连续输入](streaming_lora_service/docs/WEBSOCKET_PROTOCOL.md#llm-连续输入)。
+
 ## 目录
 
 - [启动服务](#启动服务)

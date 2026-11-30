@@ -99,6 +99,24 @@ class IncrementalDecoderTests(unittest.TestCase):
             + (2).to_bytes(2, byteorder="little", signed=True),
         )
 
+    def test_eof_flushes_crossfade_tail_when_all_codec_steps_were_decoded(self) -> None:
+        config = IncrementalDecoderConfig(chunk_steps=2, crossfade_samples=1)
+        decoders = [IncrementalAudioDecoder(config), IncrementalAudioDecoder(config)]
+        decoders[1].extend_codec_steps([0, 1])
+
+        def decode_direct(finished=False):
+            return decoders[0].decode(2, decode_fn=self.fake_decode, bytes_per_step=2, finished=finished)
+
+        def decode_buffered(finished=False):
+            return decoders[1].decode_buffered(
+                decode_fn=lambda _: self.fake_decode(0, 2), bytes_per_step=2, finished=finished,
+            )
+
+        for decode in (decode_direct, decode_buffered):
+            self.assertEqual(decode(), self.fake_decode(0, 1))
+            self.assertEqual(decode(finished=True), self.fake_decode(1, 2))
+            self.assertIsNone(decode(finished=True))
+
 
 if __name__ == "__main__":
     unittest.main()

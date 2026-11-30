@@ -1,9 +1,42 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from typing import Any
 
-from .models import SessionOptions
+from .models import ContinuousText, SessionOptions
+
+
+CONTINUOUS_TEXT_LIMIT = 4096
+_PHRASE_END = re.compile(r'[。！？；，、!?;\n][”’」』）)\]]*[ \t]*|[.,:](?=\s)[ \t]*')
+_WORD_GAP = re.compile(r"(?<=\S)[ \t]+(?=\S)")
+_ABBREVIATION = re.compile(r"(?:\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs)|\b[A-Za-z]|(?:\b[A-Za-z]\.){2,})$", re.I)
+
+
+def stable_phrase_length(text: str, *, word_boundary_threshold: int) -> int:
+    """Return a phrase boundary without trusting the end of an append as a word boundary."""
+    first_word = re.search(r"[^\W_]", text)
+    if not first_word:
+        return 0
+
+    boundary = 0
+    for match in _PHRASE_END.finditer(text, first_word.end()):
+        mark = match[0][0]
+        if mark in ".,:，" and text[match.start() - 1].isdigit():
+            after = text[match.end():].lstrip()
+            if not after or after[0].isdigit():
+                continue
+        if mark == "." and _ABBREVIATION.search(text, 0, match.start()):
+            continue
+        boundary = match.end()
+    if boundary or len(text) < word_boundary_threshold:
+        return boundary
+
+    for match in _WORD_GAP.finditer(text):
+        # A number can still acquire a unit or another digit group across this gap.
+        if text[match.start() - 1].isalpha() and text[match.end()].isalpha():
+            boundary = match.end()
+    return boundary
 
 
 class RuntimeSessionError(RuntimeError):
@@ -25,6 +58,7 @@ class RuntimeSessionState:
     attention_mask: Any = None
     past_key_values: Any = None
     past_hidden: Any = None
+    rope_deltas: Any = None
     generation_step: int = 0
     trailing_text_hidden: Any = None
     tts_pad_embed: Any = None
@@ -56,19 +90,26 @@ class RuntimeSession:
             raise RuntimeSessionError("Cannot append text after session.finish()")
         if not text:
             return
+        if self.options.continuous and len(self.state.raw_text_buffer) + len(text) > CONTINUOUS_TEXT_LIMIT:
+            raise RuntimeSessionError(f"Continuous input exceeds {CONTINUOUS_TEXT_LIMIT} characters")
         self.state.raw_text_buffer += text
         self.state.pending_text_tail = self.state.raw_text_buffer[len(self.state.committed_text) :]
 
-    def commit(self) -> str:
+    def commit(self, length: int | None = None) -> str:
         if self.state.finished:
             raise RuntimeSessionError("Cannot commit text after session.finish()")
         if not self.state.pending_text_tail:
             raise RuntimeSessionError("No pending text to commit")
-        committed_chunk = self.state.pending_text_tail
-        self.state.committed_text = self.state.raw_text_buffer
-        self.state.pending_text_tail = ""
+        if length is not None and not 0 < length <= len(self.state.pending_text_tail):
+            raise RuntimeSessionError("Invalid length for pending text commit")
+        committed_chunk = self.state.pending_text_tail[:length]
+        self.state.committed_text += committed_chunk
+        self.state.pending_text_tail = self.state.pending_text_tail[len(committed_chunk):]
         self.state.committed_chunks.append(committed_chunk)
         return committed_chunk
+
+    def continuous_text(self) -> ContinuousText:
+        return ContinuousText(self.state.committed_text, self.state.finished)
 
     def clear_pending_text(self) -> None:
         if self.state.finished:
@@ -91,6 +132,7 @@ class RuntimeSession:
         self.state.attention_mask = None
         self.state.past_key_values = None
         self.state.past_hidden = None
+        self.state.rope_deltas = None
         self.state.generation_step = 0
         self.state.trailing_text_hidden = None
         self.state.tts_pad_embed = None
@@ -145,6 +187,7 @@ class RuntimeSession:
         decoded_until_step: int,
         generation_finished: bool,
         incremental_decoder: Any,
+        rope_deltas: Any = None,
         metrics: dict[str, Any] | None = None,
     ) -> None:
         self.state.active_generation_text = text
@@ -154,6 +197,7 @@ class RuntimeSession:
         self.state.attention_mask = attention_mask
         self.state.past_key_values = past_key_values
         self.state.past_hidden = past_hidden
+        self.state.rope_deltas = rope_deltas
         self.state.generation_step = generation_step
         self.state.trailing_text_hidden = trailing_text_hidden
         self.state.tts_pad_embed = tts_pad_embed

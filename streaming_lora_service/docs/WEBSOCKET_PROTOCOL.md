@@ -397,6 +397,25 @@ V1 不要求：
 - 仅当发送 `input_text_buffer.commit` 后，才正式触发音频生成；
 - 适用于需要业务侧精细控制语音节奏的场景。
 
+### LLM 连续输入
+
+通过 `GET /healthz` 的 `capabilities.continuous_text_to_audio` 或 WebSocket `session.created` 的 `session.capabilities.continuous_text_to_audio` 检查当前后端是否支持双向流式。字段为 `true` 时，客户端可启用一次响应内的连续文本输入和 PCM 输出。
+
+使用 `--backend native` 启动服务，连接 `/api-ws/v1/realtime`，然后发送下列会话配置。
+
+```json
+{"type":"session.update","session":{"model":"qwen3-tts-flash-realtime","voice":"default","mode":"server_commit","continuous":true,"response_format":"pcm","sample_rate":24000}}
+```
+
+1. 等待 `session.updated`，确认服务返回 `continuous: true`。在发送任务中把 LLM 文本增量原样放进 `input_text_buffer.append.text`，包括空格和标点。在接收任务中同时消费 `response.audio.delta`，按顺序解码 Base64，得到 24 kHz、单声道、16 位小端 PCM。
+2. 服务会提交已稳定的意群，保留仍可能变化的尾部，例如拆包的 `3.14 kg` 或 `OpenAI`。每次 `input_text_buffer.committed` 的 `text` 是这次提交的增量。首个意群有足够稳定的文本 token 后开始合成。后续提交共享一个 `response_id`，缺文本时保留生成状态并等待。
+3. LLM 结束时发送 `session.finish`。服务提交尾部，完成音频输出，再依次返回 `response.audio.done`、`response.done` 和 `session.finished`，最后关闭连接。
+4. 取消时直接关闭 WebSocket。服务在当前模型步返回后释放状态。`input_text_buffer.clear` 只清除待提交文本。显式 `input_text_buffer.commit` 可确认当前文本边界，模型仍会保留可能被续写改变的 tokenizer 尾部。
+
+每条连接对应一次连续响应，文本上限为 4,096 个字符，超限的 append 会被拒绝。若服务在等待输入时 60 秒未收到事件，会关闭连接。响应进行中触及 codec 步数上限或发生推理错误时，服务返回 `error` 和 `status: "incomplete"` 的 `response.done`。模型与说话人在输入开始后固定。实际播放是否连续取决于上游 LLM 供给、模型吞吐与客户端播放缓冲。
+
+`continuous` 是此服务的可选字段。普通 `server_commit` 与 `commit` 保持原有的按提交生成行为，默认 `faster` 后端继续支持这两种调用。
+
 ## 7. 与内部 runtime 的映射关系
 
 | 对外兼容事件 | 内部语义 |

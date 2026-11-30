@@ -11,9 +11,10 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from .backend import (
     BackendLoadResult,
@@ -24,8 +25,9 @@ from .backend import (
 )
 from .audio_utils import pcm16le_bytes_to_wav_bytes
 from .bundle_loader import BundleLoader
-from .models import LoadedBundle, SessionOptions, SynthesizedAudio
+from .models import ContinuousAdvance, LoadedBundle, SessionOptions, SynthesizedAudio
 from .qwen_compat_ws import QwenRealtimeProtocolAdapter
+from .realtime_ws import serve_realtime
 from .runtime_session import RuntimeSession
 from .step_streamer import AudioStepStreamer, AudioStepStreamerConfig
 from .voice_registry import VoiceRegistry
@@ -227,6 +229,10 @@ class BundleSpeechService:
     def sample_rate(self) -> int:
         return int(getattr(self.deps.backend, "sample_rate", 24000))
 
+    @property
+    def supports_continuous_input(self) -> bool:
+        return isinstance(self.deps.backend, NativeQwenSpeechBackend)
+
     def build_initial_session_options(self) -> SessionOptions:
         return SessionOptions(
             model=self.public_model_alias,
@@ -239,8 +245,25 @@ class BundleSpeechService:
             voice_registry=self.deps.voice_registry,
             synthesize_callback=self.synthesize,
             stream_synthesize_callback=self.stream_synthesize,
+            continuous_synthesize_callback=(
+                self.open_continuous_synthesis if self.supports_continuous_input else None
+            ),
             audio_chunker=self.iter_stream_chunks,
             audio_chunk_duration_ms=self.deps.audio_chunk_duration_ms,
+        )
+
+    def open_continuous_synthesis(self, session: RuntimeSession) -> ContinuousAdvance:
+        backend = self.deps.backend
+        assert isinstance(backend, NativeQwenSpeechBackend)
+        profile = self.deps.voice_registry.resolve(session.options.voice, model=session.options.model)
+        return backend.continuous_synthesis(
+            speaker=profile.speaker_name,
+            language=session.options.language_type,
+            instruct=session.options.instructions or None,
+            chunk_steps=self.deps.chunk_steps,
+            left_context_steps=self.deps.left_context_steps,
+            first_chunk_steps=self.deps.first_chunk_steps,
+            crossfade_samples=self.deps.crossfade_samples,
         )
 
     def list_voices(self) -> list[dict[str, Any]]:
@@ -476,6 +499,7 @@ def create_app(
     health_path = config.health_path if config is not None else "/healthz"
 
     app = FastAPI(title="Qwen-Compatible Realtime TTS MVP")
+    offload_native = isinstance(service, BundleSpeechService) and service.supports_continuous_input
 
     def fallback_stream_chunks(synthesized: SynthesizedAudio) -> list[bytes]:
         chunk_size_bytes = max(1, int(synthesized.sample_rate * 0.32)) * max(1, synthesized.channels) * 2
@@ -511,6 +535,7 @@ def create_app(
             "status": "ok",
             "model": service.public_model_alias,
             "default_voice": service.default_voice_alias,
+            "capabilities": {"continuous_text_to_audio": getattr(service, "supports_continuous_input", False)},
         }
 
     @app.get("/v1/voices")
@@ -535,12 +560,16 @@ def create_app(
         request_id = f"req_{uuid4().hex}"
 
         if not payload.stream:
-            synthesized = service.synthesize_http(
+            synthesize = service.synthesize_http
+            request_options = dict(
                 text=payload.text,
                 model=payload.model,
                 voice=payload.voice,
                 language_type=payload.language_type,
                 instructions=payload.instructions,
+            )
+            synthesized = (
+                await run_in_threadpool(synthesize, **request_options) if offload_native else synthesize(**request_options)
             )
             asset = service.store_wav_asset(synthesized)
             audio_url = str(request.url_for("get_audio", audio_id=asset.audio_id))
@@ -584,7 +613,15 @@ def create_app(
 
             collected_audio = bytearray()
 
-            for chunk in chunk_iterable:
+            async def iter_chunks():
+                if offload_native:
+                    async for chunk in iterate_in_threadpool(chunk_iterable):
+                        yield chunk
+                else:
+                    for chunk in chunk_iterable:
+                        yield chunk
+
+            async for chunk in iter_chunks():
                 collected_audio.extend(chunk)
                 yield json.dumps(
                     build_tts_response(
@@ -619,20 +656,12 @@ def create_app(
 
     @app.websocket(ws_path)
     async def realtime_endpoint(websocket: WebSocket) -> None:
-        await websocket.accept()
-        adapter = service.create_protocol_adapter()
-        for event in adapter.open_connection(service.build_initial_session_options()):
-            await websocket.send_json(event)
-            await asyncio.sleep(0)
-
-        try:
-            while True:
-                event = await websocket.receive_json()
-                for response_event in adapter.iter_events(event):
-                    await websocket.send_json(response_event)
-                    await asyncio.sleep(0)
-        except WebSocketDisconnect:
-            return
+        await serve_realtime(
+            websocket,
+            service.create_protocol_adapter(),
+            service.build_initial_session_options(),
+            offload_legacy=offload_native,
+        )
 
     return app
 

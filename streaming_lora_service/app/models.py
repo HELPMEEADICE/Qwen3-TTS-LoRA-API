@@ -48,12 +48,16 @@ class SessionOptions:
     sample_rate: int = 24000
     instructions: str = ""
     optimize_instructions: bool = False
+    continuous: bool = False
 
     @classmethod
     def from_session_update(cls, session: Mapping[str, Any]) -> "SessionOptions":
         mode = str(session.get("mode", "server_commit"))
         if mode not in ("server_commit", "commit"):
             raise ValueError(f"Unsupported session mode: {mode}")
+        continuous = session.get("continuous", False)
+        if not isinstance(continuous, bool) or (continuous and mode != "server_commit"):
+            raise ValueError("continuous must be a boolean and requires server_commit mode")
 
         response_format = str(session.get("response_format", "pcm")).lower()
         if response_format not in ("pcm", "wav"):
@@ -75,7 +79,24 @@ class SessionOptions:
             sample_rate=int(session.get("sample_rate", 24000)),
             instructions=str(session.get("instructions", "")),
             optimize_instructions=bool(session.get("optimize_instructions", False)),
+            continuous=continuous,
         )
+
+
+@dataclass(frozen=True)
+class ContinuousText:
+    text: str
+    finished: bool
+
+
+@dataclass(frozen=True)
+class ContinuousAudioStep:
+    audio_bytes: bytes = b""
+    needs_input: bool = False
+    finish_reason: str | None = None
+
+
+ContinuousAdvance = Callable[[ContinuousText | None], ContinuousAudioStep]
 
 
 @dataclass(frozen=True)

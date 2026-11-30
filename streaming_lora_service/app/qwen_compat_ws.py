@@ -5,8 +5,8 @@ from itertools import count
 import re
 from typing import Any, Callable, Iterable, Iterator
 
-from .models import PublicVoiceProfile, SessionOptions, SynthesizedAudio
-from .runtime_session import RuntimeSession, RuntimeSessionError
+from .models import ContinuousAdvance, ContinuousAudioStep, ContinuousText, PublicVoiceProfile, SessionOptions, SynthesizedAudio
+from .runtime_session import RuntimeSession, RuntimeSessionError, stable_phrase_length
 from .voice_registry import VoiceRegistry, VoiceRegistryError
 
 
@@ -18,6 +18,7 @@ class QwenRealtimeProtocolAdapter:
         session_factory: Callable[[str, SessionOptions], RuntimeSession] | None = None,
         synthesize_callback: Callable[[RuntimeSession, str], SynthesizedAudio] | None = None,
         stream_synthesize_callback: Callable[[RuntimeSession, str], Iterable[bytes]] | None = None,
+        continuous_synthesize_callback: Callable[[RuntimeSession], ContinuousAdvance] | None = None,
         audio_chunker: Callable[[SynthesizedAudio], list[bytes]] | None = None,
         audio_chunk_duration_ms: int = 320,
         auto_commit_chars: int = 80,
@@ -28,6 +29,8 @@ class QwenRealtimeProtocolAdapter:
         self._session_factory = session_factory or RuntimeSession
         self._synthesize_callback = synthesize_callback
         self._stream_synthesize_callback = stream_synthesize_callback
+        self._continuous_synthesize_callback = continuous_synthesize_callback
+        self._continuous_response: tuple[str, str] | None = None
         self._audio_chunker = audio_chunker
         self._audio_chunk_duration_ms = audio_chunk_duration_ms
         self._auto_commit_chars = auto_commit_chars
@@ -74,9 +77,18 @@ class QwenRealtimeProtocolAdapter:
                 yield self._error("invalid_state", "Session has not been initialized")
                 return
             if event_type == "input_text_buffer.append":
-                text = str(event.get("text", ""))
+                text = event.get("text", "")
+                if not isinstance(text, str):
+                    raise ValueError("text must be a string")
                 self._session.append_text(text)
-                if self._session.options.mode == "server_commit" and self._should_auto_commit():
+                if self._session.options.continuous:
+                    boundary = stable_phrase_length(
+                        self._session.state.pending_text_tail,
+                        word_boundary_threshold=self._auto_commit_chars,
+                    )
+                    if boundary:
+                        yield from self._iter_commit_events(boundary)
+                elif self._session.options.mode == "server_commit" and self._should_auto_commit():
                     yield from self._iter_commit_events()
                 return
             if event_type == "input_text_buffer.commit":
@@ -101,6 +113,11 @@ class QwenRealtimeProtocolAdapter:
             options = SessionOptions.from_session_update(event.get("session", {}))
             profile = self.voice_registry.resolve(options.voice, model=options.model)
             self._validate_realtime_audio_contract(options)
+            if options.continuous and self._continuous_synthesize_callback is None:
+                raise ValueError("Continuous input requires the native backend")
+            if self._session and (options.continuous or self._session.options.continuous):
+                if self._session.state.raw_text_buffer or self._session.state.finished:
+                    raise ValueError("Session options are fixed after continuous input begins")
         except Exception as exc:  # pragma: no cover - converted to protocol error response
             return [self._error("invalid_value", str(exc))]
 
@@ -118,21 +135,48 @@ class QwenRealtimeProtocolAdapter:
         events.append({"event_id": self._next_id("event", self._response_counter), "type": "session.updated", "session": payload})
         return events
 
-    def _iter_commit_events(self) -> Iterator[dict[str, Any]]:
+    def _iter_commit_events(self, length: int | None = None) -> Iterator[dict[str, Any]]:
         assert self._session is not None
-        committed_text = self._session.commit()
-        yield from self._iter_generation_events(committed_text)
+        yield from self._iter_generation_events(self._session.commit(length))
 
     def _iter_generation_events(self, committed_text: str) -> Iterator[dict[str, Any]]:
         assert self._session is not None
-        response_id = self._next_id("resp", self._response_counter)
-        item_id = self._next_id("item", self._item_counter)
+        existing_response = self._continuous_response
+        if existing_response is None:
+            response = (self._next_id("resp", self._response_counter), self._next_id("item", self._item_counter))
+            if self._session.options.continuous:
+                self._continuous_response = response
+        else:
+            response = existing_response
         yield {
             "event_id": self._next_id("event", self._response_counter),
             "type": "input_text_buffer.committed",
-            "item_id": item_id,
+            "item_id": response[1],
             "text": committed_text,
         }
+        if existing_response is None:
+            yield from self._iter_response_start(response)
+        if self._session.options.continuous:
+            return
+
+        if self._stream_synthesize_callback is not None:
+            chunks = self._stream_synthesize_callback(self._session, committed_text)
+        elif self._synthesize_callback is not None:
+            synthesized = self._synthesize_callback(self._session, committed_text)
+            chunk_size_bytes = self._chunk_size_bytes(synthesized.sample_rate, synthesized.channels)
+            chunks = self._audio_chunker(synthesized) if self._audio_chunker is not None else self._chunk_audio(
+                synthesized.audio_bytes, chunk_size_bytes
+            )
+        else:
+            chunks = ()
+        for chunk in chunks:
+            if chunk:
+                yield self._audio_delta(response, chunk)
+        yield from self._iter_response_done(response, len(committed_text))
+
+    def _iter_response_start(self, response: tuple[str, str]) -> Iterator[dict[str, Any]]:
+        assert self._session is not None
+        response_id, item_id = response
         yield {
             "event_id": self._next_id("event", self._response_counter),
             "type": "response.created",
@@ -171,35 +215,23 @@ class QwenRealtimeProtocolAdapter:
             "part": {"type": "audio", "text": ""},
         }
 
-        if self._stream_synthesize_callback is not None:
-            for chunk in self._stream_synthesize_callback(self._session, committed_text):
-                if not chunk:
-                    continue
-                yield {
-                    "event_id": self._next_id("event", self._response_counter),
-                    "type": "response.audio.delta",
-                    "response_id": response_id,
-                    "item_id": item_id,
-                    "output_index": 0,
-                    "content_index": 0,
-                    "delta": base64.b64encode(chunk).decode("ascii"),
-                }
-        elif self._synthesize_callback is not None:
-            synthesized = self._synthesize_callback(self._session, committed_text)
-            chunk_size_bytes = self._chunk_size_bytes(synthesized.sample_rate, synthesized.channels)
-            if synthesized.audio_bytes:
-                chunks = self._audio_chunker(synthesized) if self._audio_chunker is not None else self._chunk_audio(synthesized.audio_bytes, chunk_size_bytes)
-                for chunk in chunks:
-                    yield {
-                        "event_id": self._next_id("event", self._response_counter),
-                        "type": "response.audio.delta",
-                        "response_id": response_id,
-                        "item_id": item_id,
-                        "output_index": 0,
-                        "content_index": 0,
-                        "delta": base64.b64encode(chunk).decode("ascii"),
-                    }
+    def _audio_delta(self, response: tuple[str, str], chunk: bytes) -> dict[str, Any]:
+        response_id, item_id = response
+        return {
+            "event_id": self._next_id("event", self._response_counter),
+            "type": "response.audio.delta",
+            "response_id": response_id,
+            "item_id": item_id,
+            "output_index": 0,
+            "content_index": 0,
+            "delta": base64.b64encode(chunk).decode("ascii"),
+        }
 
+    def _iter_response_done(
+        self, response: tuple[str, str], characters: int, *, status: str = "completed"
+    ) -> Iterator[dict[str, Any]]:
+        assert self._session is not None
+        response_id, item_id = response
         yield {
             "event_id": self._next_id("event", self._response_counter),
             "type": "response.audio.done",
@@ -226,7 +258,7 @@ class QwenRealtimeProtocolAdapter:
                 "id": item_id,
                 "object": "realtime.item",
                 "type": "message",
-                "status": "completed",
+                "status": status,
                 "role": "assistant",
                 "content": [{"type": "audio", "text": ""}],
             },
@@ -238,7 +270,7 @@ class QwenRealtimeProtocolAdapter:
                 "id": response_id,
                 "object": "realtime.response",
                 "conversation_id": "",
-                "status": "completed",
+                "status": status,
                 "modalities": ["audio"],
                 "voice": self._session.options.voice,
                 "output": [
@@ -246,12 +278,12 @@ class QwenRealtimeProtocolAdapter:
                         "id": item_id,
                         "object": "realtime.item",
                         "type": "message",
-                        "status": "completed",
+                        "status": status,
                         "role": "assistant",
                         "content": [{"type": "audio", "text": ""}],
                     }
                 ],
-                "usage": {"characters": len(committed_text)},
+                "usage": {"characters": characters},
             },
         }
 
@@ -260,7 +292,47 @@ class QwenRealtimeProtocolAdapter:
         final_chunk = self._session.finish()
         if final_chunk:
             yield from self._iter_generation_events(final_chunk)
-        yield {
+        if self._continuous_response is None:
+            yield self._session_finished_event()
+
+    @property
+    def continuous(self) -> bool:
+        return self._session is not None and self._session.options.continuous
+
+    def continuous_input(self) -> ContinuousText | None:
+        if self._continuous_response is None:
+            return None
+        assert self._session is not None
+        return self._session.continuous_text()
+
+    def open_continuous_synthesis(self) -> ContinuousAdvance:
+        assert self._session is not None and self._continuous_synthesize_callback is not None
+        return self._continuous_synthesize_callback(self._session)
+
+    def iter_continuous_audio_events(self, step: ContinuousAudioStep) -> Iterator[dict[str, Any]]:
+        assert self._session is not None and self._continuous_response is not None
+        response = self._continuous_response
+        if step.audio_bytes:
+            yield self._audio_delta(response, step.audio_bytes)
+        if step.finish_reason is None:
+            return
+
+        unsuccessful = step.finish_reason not in {"eos", "empty"}
+        if step.finish_reason == "length":
+            yield self._error("generation_limit", "Continuous synthesis reached its codec step limit")
+        elif step.finish_reason == "timeout":
+            yield self._error("input_timeout", "Continuous input timed out")
+        elif unsuccessful:
+            yield self._error("generation_failed", "Continuous synthesis did not finish")
+        yield from self._iter_response_done(
+            response,
+            len(self._session.state.committed_text),
+            status="incomplete" if unsuccessful else "completed",
+        )
+        yield self._session_finished_event()
+
+    def _session_finished_event(self) -> dict[str, Any]:
+        return {
             "event_id": self._next_id("event", self._response_counter),
             "type": "session.finished",
         }
@@ -282,6 +354,8 @@ class QwenRealtimeProtocolAdapter:
             "sample_rate": options.sample_rate,
             "instructions": options.instructions,
             "optimize_instructions": options.optimize_instructions,
+            "capabilities": {"continuous_text_to_audio": self._continuous_synthesize_callback is not None},
+            **({"continuous": True} if options.continuous else {}),
         }
 
     def _should_auto_commit(self) -> bool:

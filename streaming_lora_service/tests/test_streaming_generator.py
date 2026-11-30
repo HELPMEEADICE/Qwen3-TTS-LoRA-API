@@ -3,12 +3,13 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import cast
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
 from streaming_lora_service.app.audio_utils import float_audio_to_pcm16le_bytes
-from streaming_lora_service.app.models import SessionOptions
+from streaming_lora_service.app.models import ContinuousText, SessionOptions
 from streaming_lora_service.app.runtime_session import RuntimeSession
 from streaming_lora_service.app.streaming_generator import StreamingCustomVoiceGenerator
 
@@ -186,6 +187,43 @@ class FakeBFloat16Qwen3TTS(FakeQwen3TTS):
 
 
 class StreamingGeneratorTests(unittest.TestCase):
+    def test_continuous_generation_waits_and_resumes_with_the_same_decoder(self) -> None:
+        qwen = FakeQwen3TTS()
+        qwen.device = torch.device("cpu")
+        talker = qwen.model.talker
+        eos = talker.config.codec_eos_token_id
+        talker._planned_tokens = [eos, 11, 12, 13, 14, 15, eos]
+
+        def tokenize(_qwen, source):
+            body = list(map(ord, source.text))
+            count = len(body) if source.finished else len(body) - 1
+            return [101, 102, 103, *body, 104, 105, 106, 107, 108], count
+
+        with patch("streaming_lora_service.app.streaming_generator.tokenize_continuous_text", tokenize):
+            generator = StreamingCustomVoiceGenerator.start_continuous(
+                qwen, ContinuousText("ab,", False), speaker="inference_speaker", first_chunk_steps=1
+            )
+            self.assertIsNotNone(generator)
+            decoder = generator.decoder
+            self.assertIsNotNone(generator.step())
+            self.assertTrue(generator.needs_input)
+            self.assertIsNone(generator.step())
+            self.assertTrue(generator.state.sampled_tokens[0] != eos)
+
+            generator.update_input(ContinuousText("ab,cd", False))
+            self.assertFalse(generator.needs_input)
+            list(generator.iter_audio_chunks())
+            self.assertTrue(generator.needs_input)
+            self.assertEqual(generator.state.generation_step, 3)
+            self.assertFalse(generator.state.finished)
+            self.assertIs(generator.decoder, decoder)
+
+            generator.update_input(ContinuousText("ab,cd!", True))
+            list(generator.iter_audio_chunks())
+            self.assertEqual(generator.state.generation_step, 6)
+            self.assertEqual(generator.metrics.finish_reason, "eos")
+            self.assertEqual(decoder.emitted_until_step, 6)
+
     @staticmethod
     def make_session() -> RuntimeSession:
         return RuntimeSession(

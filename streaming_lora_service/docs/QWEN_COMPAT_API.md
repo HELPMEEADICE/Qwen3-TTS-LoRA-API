@@ -252,6 +252,8 @@ V1 的主公开接口为 Realtime WebSocket。
 
 ### 7.2 Realtime 增量文本
 
+需要把 LLM 的多次 append 合成为同一个音频响应时，见 [LLM 连续输入](WEBSOCKET_PROTOCOL.md#llm-连续输入)。
+
 ```json
 {
   "event_id": "event_124",
