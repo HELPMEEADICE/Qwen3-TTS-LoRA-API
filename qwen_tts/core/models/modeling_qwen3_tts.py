@@ -48,6 +48,7 @@ from .configuration_qwen3_tts import (Qwen3TTSConfig,
                                       Qwen3TTSSpeakerEncoderConfig,
                                       Qwen3TTSTalkerCodePredictorConfig,
                                       Qwen3TTSTalkerConfig)
+from .cuda_graph_rms_norm import normalize_during_capture, prepare_kernel
 
 logger = logging.get_logger(__name__)
 
@@ -594,6 +595,9 @@ class Qwen3TTSRotaryEmbedding(nn.Module):
 
 @use_kernel_forward_from_hub("RMSNorm")
 class Qwen3TTSRMSNorm(nn.Module):
+    _graph_kernel = None
+    _graph_device = None
+
     def __init__(self, hidden_size, eps=1e-6):
         """
         Qwen3TTSRMSNorm is equivalent to T5LayerNorm
@@ -603,6 +607,11 @@ class Qwen3TTSRMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states):
+        if (self._graph_kernel is not None and not self.training and hidden_states.device == self._graph_device
+                and torch.cuda.is_current_stream_capturing()):
+            result = normalize_during_capture(self._graph_kernel, hidden_states, self.weight, self.variance_epsilon)
+            if result is not None:
+                return result
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
@@ -657,6 +666,20 @@ def eager_attention_forward(
     return attn_output, attn_weights
 
 
+def _merge_mrope_sections(embedding, mrope_section, interleaved):
+    if interleaved:
+        half = embedding[..., : embedding.shape[-1] // 2]
+        merged = half[0].clone()
+        modalities = len(mrope_section)
+        for i, width in enumerate(mrope_section[1:], 1):
+            section = slice(i, width * modalities, modalities)
+            merged[..., section] = half[i, ..., section]
+        return torch.cat((merged, merged), dim=-1)
+
+    sections = embedding.split(mrope_section * 2, dim=-1)
+    return torch.cat([section[i % 3] for i, section in enumerate(sections)], dim=-1)
+
+
 def apply_multimodal_rotary_pos_emb(q, k, cos, sin, mrope_section, mrope_interleaved=False, unsqueeze_dim=1):
     """Applies Rotary Position Embedding with Multimodal Sections to the query and key tensors (https://qwenlm.github.io/blog/qwen2-vl/).
 
@@ -689,39 +712,9 @@ def apply_multimodal_rotary_pos_emb(q, k, cos, sin, mrope_section, mrope_interle
     Returns:
         `tuple(torch.Tensor)` comprising of the query and key tensors rotated using the Rotary Position Embedding.
     """
-    if mrope_interleaved:
-
-        def apply_interleaved_rope(x, modality_num):
-            x_t = x[0].clone()
-            index_ranges = []
-            for i, n in enumerate(mrope_section[1:], 1):
-                beg_idx = i
-                end_idx = n * modality_num
-                index_ranges.append((beg_idx, end_idx))
-            for beg_idx, end_idx in index_ranges:
-                x_t[..., beg_idx:end_idx:modality_num] = x[beg_idx, ..., beg_idx:end_idx:modality_num]
-            return x_t
-
-        dim = cos.shape[-1]
-        modality_num = len(mrope_section)
-        cos = torch.cat([apply_interleaved_rope(cos[..., : dim // 2], modality_num)] * 2, dim=-1).unsqueeze(
-            unsqueeze_dim
-        )
-        sin = torch.cat([apply_interleaved_rope(sin[..., : dim // 2], modality_num)] * 2, dim=-1).unsqueeze(
-            unsqueeze_dim
-        )
-    else:
-        mrope_section = mrope_section * 2
-        cos = torch.cat([m[i % 3] for i, m in enumerate(cos.split(mrope_section, dim=-1))], dim=-1).unsqueeze(
-            unsqueeze_dim
-        )
-        sin = torch.cat([m[i % 3] for i, m in enumerate(sin.split(mrope_section, dim=-1))], dim=-1).unsqueeze(
-            unsqueeze_dim
-        )
-
-    q_embed = (q * cos) + (rotate_half(q) * sin)
-    k_embed = (k * cos) + (rotate_half(k) * sin)
-    return q_embed, k_embed
+    cos = _merge_mrope_sections(cos, mrope_section, mrope_interleaved)
+    sin = _merge_mrope_sections(sin, mrope_section, mrope_interleaved)
+    return apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
 
 class Qwen3TTSTalkerAttention(nn.Module):
@@ -765,6 +758,7 @@ class Qwen3TTSTalkerAttention(nn.Module):
         attention_mask: Optional[torch.Tensor],
         past_key_values: Optional[Cache] = None,
         cache_position: Optional[torch.LongTensor] = None,
+        merged_position_embeddings: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[tuple[torch.Tensor]]]:
         input_shape = hidden_states.shape[:-1]
@@ -775,9 +769,12 @@ class Qwen3TTSTalkerAttention(nn.Module):
         value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
         cos, sin = position_embeddings
-        query_states, key_states = apply_multimodal_rotary_pos_emb(
-            query_states, key_states, cos, sin, self.rope_scaling["mrope_section"], self.rope_scaling["interleaved"]
-        )
+        if merged_position_embeddings is None:
+            query_states, key_states = apply_multimodal_rotary_pos_emb(
+                query_states, key_states, cos, sin, self.rope_scaling["mrope_section"], self.rope_scaling["interleaved"]
+            )
+        else:
+            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, *merged_position_embeddings)
 
         if past_key_values is not None:
             # sin and cos are specific to RoPE models; cache_position needed for the static cache
@@ -1053,6 +1050,7 @@ class Qwen3TTSTalkerCodePredictorModel(Qwen3TTSPreTrainedModel):
         output_hidden_states=None,
         cache_position=None,
         generation_steps=None,
+        position_embeddings=None,
         **flash_attn_kwargs,
     ) -> BaseModelOutputWithPast:
         if input_ids is not None:
@@ -1112,7 +1110,8 @@ class Qwen3TTSTalkerCodePredictorModel(Qwen3TTSPreTrainedModel):
         hidden_states = inputs_embeds
 
         # create position embeddings to be shared across the decoder layers
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        if position_embeddings is None:
+            position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         # decoder layers
         all_hidden_states = () if output_hidden_states else None
@@ -1424,6 +1423,18 @@ class Qwen3TTSTalkerDecoderLayer(GradientCheckpointingLayer):
         return outputs
 
 
+class _PromptTextEmbedding(nn.Embedding):
+    """Optionally gather prompt rows on the host before transferring them to the talker."""
+
+    host_lookup = False
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if self.host_lookup and self.weight.device.type == "cpu" and input.device.type == "cuda":
+            rows = super().forward(input.cpu())
+            return rows.to(input.device, non_blocking=True)
+        return super().forward(input)
+
+
 class Qwen3TTSTalkerModel(Qwen3TTSTalkerTextPreTrainedModel):
     config_class = Qwen3TTSTalkerConfig
     base_model_prefix = "talker.model"
@@ -1439,7 +1450,7 @@ class Qwen3TTSTalkerModel(Qwen3TTSTalkerTextPreTrainedModel):
         self.rotary_emb = Qwen3TTSTalkerRotaryEmbedding(config)
         self.gradient_checkpointing = False
         self.codec_embedding = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.text_embedding = nn.Embedding(config.text_vocab_size, config.text_hidden_size)
+        self.text_embedding = _PromptTextEmbedding(config.text_vocab_size, config.text_hidden_size)
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -1449,6 +1460,16 @@ class Qwen3TTSTalkerModel(Qwen3TTSTalkerTextPreTrainedModel):
     
     def get_text_embeddings(self):
         return self.text_embedding
+
+    def offload_text_embedding(self) -> bool:
+        """Keep the prompt-only vocabulary on the host in a single-GPU inference service."""
+        embedding = self.text_embedding
+        if (type(embedding) is _PromptTextEmbedding and embedding.weight.device.type == "cuda"
+                and not self.training and not hasattr(embedding, "_hf_hook")):
+            embedding.cpu()
+            embedding.host_lookup = True
+            return True
+        return False
 
     def set_input_embeddings(self, value):
         self.embed_tokens = value
@@ -1521,6 +1542,10 @@ class Qwen3TTSTalkerModel(Qwen3TTSTalkerTextPreTrainedModel):
 
         # create position embeddings to be shared across the decoder layers
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        rope = self.config.rope_scaling
+        merged_position_embeddings = tuple(
+            _merge_mrope_sections(emb, rope["mrope_section"], rope["interleaved"]) for emb in position_embeddings
+        )
 
         # decoder layers
         all_hidden_states = () if output_hidden_states else None
@@ -1539,6 +1564,7 @@ class Qwen3TTSTalkerModel(Qwen3TTSTalkerTextPreTrainedModel):
                 use_cache=use_cache,
                 cache_position=cache_position,
                 position_embeddings=position_embeddings,
+                merged_position_embeddings=merged_position_embeddings,
                 **flash_attn_kwargs,
             )
 
@@ -1593,6 +1619,14 @@ class Qwen3TTSTalkerForConditionalGeneration(Qwen3TTSTalkerTextPreTrainedModel, 
 
     def get_text_embeddings(self):
         return self.model.get_text_embeddings()
+
+    def prepare_cuda_graph_rms_norm(self):
+        """Prepare optional pointwise kernels before capturing either decoder graph."""
+        for layer in self.modules():
+            if (type(layer) is Qwen3TTSRMSNorm and layer.weight.device.type == "cuda"
+                    and layer.weight.dtype == torch.bfloat16 and layer.weight.numel() in (128, 1024, 2048)):
+                layer._graph_device = layer.weight.device
+                layer._graph_kernel = prepare_kernel(layer.weight.device)
     
     def set_input_embeddings(self, value):
         self.model.embed_tokens = value
@@ -1653,6 +1687,8 @@ class Qwen3TTSTalkerForConditionalGeneration(Qwen3TTSTalkerTextPreTrainedModel, 
         subtalker_top_p=None,
         subtalker_top_k=None,
         subtalker_temperature=None,
+        logits_to_keep: int | torch.Tensor = 0,
+        generation_hidden_only: bool = False,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         r"""
@@ -1675,7 +1711,7 @@ class Qwen3TTSTalkerForConditionalGeneration(Qwen3TTSTalkerTextPreTrainedModel, 
                 top_p=subtalker_top_p,
                 top_k=subtalker_top_k,
                 temperature=subtalker_temperature,
-                output_hidden_states=True,
+                output_hidden_states=False,
                 return_dict_in_generate=True,
             )
             codec_ids = torch.cat((input_ids, predictor_result.sequences), dim=-1)
@@ -1718,13 +1754,17 @@ class Qwen3TTSTalkerForConditionalGeneration(Qwen3TTSTalkerTextPreTrainedModel, 
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             output_attentions=output_attentions,
-            output_hidden_states=output_hidden_states,
+            output_hidden_states=False if generation_hidden_only else output_hidden_states,
             cache_position=cache_position,
             **kwargs,
         )
 
         hidden_states = outputs.last_hidden_state
-        logits = self.codec_head(hidden_states)
+        logits_index = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        logits = self.codec_head(hidden_states if labels is not None else hidden_states[:, logits_index, :])
+        last_hidden = hidden_states[:, -1:, :]
+        if generation_hidden_only and hidden_states.shape[1] > 1:
+            last_hidden = last_hidden.clone()  # The outer generator retains this across all decoding steps.
 
         loss = None
         if labels is not None:
@@ -1735,9 +1775,9 @@ class Qwen3TTSTalkerForConditionalGeneration(Qwen3TTSTalkerTextPreTrainedModel, 
             loss=loss,
             logits=logits,
             past_key_values=outputs.past_key_values,
-            hidden_states=(outputs.hidden_states, codec_ids),
+            hidden_states=((last_hidden,) if generation_hidden_only else outputs.hidden_states, codec_ids),
             attentions=outputs.attentions,
-            past_hidden=hidden_states[:, -1:, :],
+            past_hidden=last_hidden,
             generation_step=generation_step + 1,
             trailing_text_hidden=trailing_text_hidden,
             tts_pad_embed=tts_pad_embed,
@@ -1866,6 +1906,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin)
         revision="main",
         use_safetensors=None,
         weights_only=True,
+        before_speech_tokenizer: Optional[Callable] = None,
         **kwargs,
     ):
         # Hotfix to enable passing the correct attn implementation which is stored in the config but not in kwargs
@@ -1888,6 +1929,10 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin)
             attn_implementation=requested_attn_implementation,
             **kwargs,
         )
+        if before_speech_tokenizer is not None:
+            # Let a single-device service finish adapter setup and free its
+            # prompt table's GPU storage before allocating the audio model.
+            before_speech_tokenizer(model)
         if not local_files_only and not os.path.isdir(pretrained_model_name_or_path):
             download_cache_dir = kwargs.get("cache_dir", cache_dir)
             download_revision = kwargs.get("revision", revision)
@@ -2056,6 +2101,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin)
             if eos_token_id is not None
             else self.config.talker_config.codec_eos_token_id,
             "repetition_penalty": repetition_penalty,
+            "generation_hidden_only": True,
             "suppress_tokens": [
                 i
                 for i in range(self.config.talker_config.vocab_size - 1024, self.config.talker_config.vocab_size)

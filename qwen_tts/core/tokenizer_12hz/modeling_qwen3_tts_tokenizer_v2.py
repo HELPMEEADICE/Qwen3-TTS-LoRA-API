@@ -188,7 +188,8 @@ class Qwen3TTSTokenizerV2CausalConvNet(nn.Module):
 
     def forward(self, hidden_state):
         extra_padding = self._get_extra_padding_for_conv1d(hidden_state)
-        hidden_state = F.pad(hidden_state, (self.padding, extra_padding), mode="constant", value=0)
+        if self.padding or extra_padding:
+            hidden_state = F.pad(hidden_state, (self.padding, extra_padding), mode="constant", value=0)
         return self.conv(hidden_state).contiguous()
 
 
@@ -609,7 +610,12 @@ class SnakeBeta(nn.Module):
         beta = self.beta.unsqueeze(0).unsqueeze(-1)
         alpha = torch.exp(alpha)
         beta = torch.exp(beta)
-        hidden_states = hidden_states + (1.0 / (beta + self.no_div_by_zero)) * torch.pow(
+        inv_beta = 1.0 / (beta + self.no_div_by_zero)
+        if not torch.is_grad_enabled() and alpha.dtype == beta.dtype:
+            # Reuse a private waveform-sized buffer through the periodic branch.
+            periodic = hidden_states * alpha
+            return periodic.sin_().square_().mul_(inv_beta).add_(hidden_states)
+        hidden_states = hidden_states + inv_beta * torch.pow(
             torch.sin(hidden_states * alpha), 2
         )
 
@@ -674,6 +680,11 @@ class EuclideanCodebook(nn.Module):
         self.embedding_sum = nn.Parameter(torch.zeros(codebook_size, dim))
 
     def decode(self, codes: torch.Tensor) -> torch.Tensor:
+        if not torch.is_grad_enabled() and codes.numel() < self.codebook_size:
+            # A streaming chunk needs only a few rows of the codebook.
+            sums = F.embedding(codes, self.embedding_sum)
+            usage = F.embedding(codes, self.cluster_usage[:, None])
+            return sums / usage.clamp(min=self.epsilon)
         embedding = self.embedding_sum / self.cluster_usage.clamp(min=self.epsilon)[:, None]
         quantized = F.embedding(codes, embedding)
         return quantized
@@ -884,6 +895,8 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         return wav.clamp(min=-1, max=1)
 
     def chunked_decode(self, codes, chunk_size=300, left_context_size=25):
+        if 0 < codes.shape[-1] <= chunk_size:
+            return self(codes)
         wavs = []
         start_index = 0
         while start_index < codes.shape[-1]:

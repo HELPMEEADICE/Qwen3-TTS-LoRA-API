@@ -25,7 +25,7 @@
   `--lora` - `LoRA适配器目录名 (相对于 ./lora/), 如"multi_5speakers", 默认使用lora/adapter下的适配器`
   `--lora-epoch` - `指定checkpoint epoch编号 (指定后从checkpoint-epoch-X/adapter加载)`
   `--speaker` - `指定说话人名称 (多说话人LoRA时使用)`
-  `--lora-all` - `加载./lora/下所有LoRA进显存，支持API动态切换/卸载LoRA`
+  `--lora-all` - `预加载./lora/下所有LoRA到内存，支持API动态切换/卸载LoRA`
 
 ## 调用:
 
@@ -179,6 +179,8 @@ RESP: 无
 """
 
 import argparse
+import asyncio
+import contextlib
 import io
 import json
 import os
@@ -187,7 +189,7 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -195,7 +197,8 @@ import numpy as np
 import torch
 import soundfile as sf
 from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.responses import StreamingResponse, JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 import uvicorn
 
 _script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -208,7 +211,7 @@ if _script_dir not in sys.path:
 
 from faster_qwen3_tts import FasterQwen3TTS
 from lora_finetuning.common import (load_json, load_lora_adapter,
-                                    apply_config_patch, apply_multi_speaker_patches,
+                                    apply_config_patch, load_multi_speaker_patch, load_speaker_patch,
                                     apply_single_speaker_from_multi,
                                     apply_speaker_patch)
 from safetensors.torch import load_file
@@ -306,19 +309,34 @@ class LoRAInfo:
     available_speakers: list[str]
     config_patch: dict
     is_multi_speaker: bool
-    adapter_weights: dict | None = None
+    adapter_weights: torch.Tensor | dict | None = None
+    speaker_embeddings: dict[int, torch.Tensor] | None = None
+    speaker_file_version: tuple[int, int] | None = None
+
+    def speaker_embedding(self, speaker: str):
+        stat = self.speaker_patch_file.stat()
+        version = (stat.st_mtime_ns, stat.st_size)
+        if self.speaker_file_version != version:
+            if self.is_multi_speaker:
+                speakers = load_multi_speaker_patch(self.speaker_patch_file)
+            else:
+                sid, embedding = load_speaker_patch(self.speaker_patch_file)
+                speakers = {sid: embedding}
+            # Release file mappings so a running Windows server permits bundle updates.
+            self.speaker_embeddings = {sid: embedding.clone() for sid, embedding in speakers.items()}
+            self.speaker_file_version = version
+
+        sid = (int(self.config_patch["talker_config"]["spk_id"][speaker])
+               if self.is_multi_speaker else next(iter(self.speaker_embeddings)))
+        if sid not in self.speaker_embeddings:
+            raise ValueError(f"Missing speaker embedding for '{speaker}' (id {sid})")
+        return sid, self.speaker_embeddings[sid]
 
 
 class MultiLoRAManager:
     """
-    多LoRA管理器：将所有LoRA权重预加载到显存，支持动态切换和卸载。
-
-    原理：
-    1. 注入第一个LoRA作为"模板"建立PEFT层结构
-    2. 构建CUDA Graph（包含LoRA层的计算）
-    3. 将所有LoRA权重预加载到GPU显存
-    4. 切换时通过 set_peft_model_state_dict 原地更新权重（内存地址不变，CUDA Graph兼容）
-    5. 卸载时清零LoRA权重，恢复 voice_clone 模式
+    在内存中预加载适配器。标准 LoRA 共用一块设备权重缓冲区，
+    切换只需一次拷贝，CUDA Graph 捕获的权重地址保持稳定。
     """
 
     def __init__(self, lora_root: str, device: str, dtype: torch.dtype):
@@ -332,7 +350,8 @@ class MultiLoRAManager:
         self._base_tts_model_type: str | None = None
         self._base_spk_id: dict = {}
         self._base_spk_is_dialect: dict = {}
-        self._zero_weights: dict[str, torch.Tensor] = {}
+        self._weight_bank: torch.Tensor | None = None
+        self._adapter_targets: dict[str, torch.Tensor] = {}
         self._lock = threading.Lock()
 
     @property
@@ -379,6 +398,7 @@ class MultiLoRAManager:
 
         return list(self.loras.keys())
 
+    @torch.no_grad()
     def inject_template_and_load_all(self, model) -> bool:
         if not self.loras:
             return False
@@ -390,44 +410,58 @@ class MultiLoRAManager:
         load_lora_adapter(model, first_info.adapter_dir)
         model.eval()
 
+        targets = get_peft_model_state_dict(model, state_dict=model.state_dict(keep_vars=True))
+        self._adapter_targets = targets
+        # Only rebind ordinary independent LoRA matrices before graph capture.
+        # More complex PEFT layouts keep their regular state-dict loader.
+        first_target = next(iter(targets.values()), None)
+        if targets and all(
+            key.endswith((".lora_A.weight", ".lora_B.weight"))
+            and isinstance(param, torch.nn.Parameter)
+            and param.dtype == first_target.dtype and param.device == first_target.device
+            for key, param in targets.items()
+        ) and len({v.untyped_storage().data_ptr() for v in targets.values()}) == len(targets):
+            self._weight_bank = torch.cat([v.reshape(-1) for v in targets.values()])
+            offset = 0
+            for param in targets.values():
+                param.set_(self._weight_bank.narrow(0, offset, param.numel()).view_as(param))
+                offset += param.numel()
+
         for lora_id, info in self.loras.items():
             safetensors_path = info.adapter_dir / "adapter_model.safetensors"
-            print(f"[LoRA管理器] 预加载LoRA权重到显存: {lora_id} ({safetensors_path})")
+            print(f"[LoRA管理器] 预加载LoRA权重到内存: {lora_id} ({safetensors_path})")
             raw = load_file(str(safetensors_path))
-            info.adapter_weights = {
-                k: v.to(device=self.device, dtype=self.dtype)
-                for k, v in raw.items()
-            }
-
-        current_state = get_peft_model_state_dict(model)
-        self._zero_weights = {
-            k: torch.zeros_like(v, device=self.device, dtype=self.dtype)
-            for k, v in current_state.items()
-        }
+            if (self._weight_bank is not None and raw.keys() == targets.keys()
+                    and all(raw[k].shape == v.shape for k, v in targets.items())):
+                packed = torch.empty(self._weight_bank.numel(), dtype=self._weight_bank.dtype,
+                                     device="cpu", pin_memory=self._weight_bank.is_cuda)
+                offset = 0
+                for key in targets:
+                    src = raw[key]
+                    packed.narrow(0, offset, src.numel()).view_as(src).copy_(src.to(dtype=self.dtype))
+                    offset += src.numel()
+                info.adapter_weights = packed
+            else:
+                info.adapter_weights = {k: v.to(dtype=self.dtype, copy=True) for k, v in raw.items()}
 
         self._model = model
         self._base_tts_model_type = model.tts_model_type
         self._base_spk_id = dict(model.config.talker_config.spk_id)
         self._base_spk_is_dialect = dict(model.config.talker_config.spk_is_dialect)
 
-        gpu_mem = sum(
-            sum(t.numel() * t.element_size() for t in info.adapter_weights.values())
-            for info in self.loras.values()
-        ) / (1024 ** 2)
-        print(f"[LoRA管理器] 共加载 {len(self.loras)} 个LoRA适配器 (显存占用约 {gpu_mem:.1f}MiB)")
+        print(f"[LoRA管理器] 共预加载 {len(self.loras)} 个LoRA适配器")
         return True
 
     def activate(self, lora_id: str, speaker: str | None = None):
-        """公开的activate方法，内部加锁"""
         with self._lock:
             return self._activate_internal(lora_id, speaker)
 
     def deactivate(self):
-        """公开的deactivate方法，内部加锁"""
         with self._lock:
             self._deactivate_internal()
             print("[LoRA管理器] LoRA已卸载, 回到voice_clone模式")
 
+    @torch.no_grad()
     def _activate_internal(self, lora_id: str, speaker: str | None = None):
         if lora_id not in self.loras:
             raise ValueError(
@@ -439,8 +473,6 @@ class MultiLoRAManager:
 
         info = self.loras[lora_id]
 
-        set_peft_model_state_dict(self._model, info.adapter_weights)
-
         if speaker:
             if speaker not in info.available_speakers:
                 raise ValueError(
@@ -448,20 +480,29 @@ class MultiLoRAManager:
                     f"可用: {info.available_speakers}"
                 )
 
-            self._restore_base_config()
-            apply_config_patch(self._model, info.config_patch)
+            sid, embedding = info.speaker_embedding(speaker)
+            weight = self._model.talker.model.codec_embedding.weight
+            if not 0 <= sid < weight.shape[0] or embedding.numel() != weight.shape[1]:
+                raise ValueError(f"Invalid speaker embedding for '{speaker}' (id {sid})")
 
-            if info.is_multi_speaker:
-                apply_single_speaker_from_multi(
-                    self._model, info.speaker_patch_file, info.config_patch, speaker
-                )
+        if self.active_lora_id != lora_id:
+            if isinstance(info.adapter_weights, torch.Tensor):
+                self._weight_bank.copy_(info.adapter_weights, non_blocking=True)
             else:
-                apply_speaker_patch(self._model, info.speaker_patch_file)
+                if self._weight_bank is not None:
+                    for key, value in info.adapter_weights.items():
+                        target = self._adapter_targets.get(key)
+                        if target is not None and target.shape != value.shape:
+                            raise ValueError(f"LoRA '{lora_id}' has incompatible shape for {key}")
+                set_peft_model_state_dict(self._model, info.adapter_weights)
 
+        self._restore_base_config()
+        if speaker:
+            apply_config_patch(self._model, info.config_patch)
+            weight[sid].copy_(embedding.reshape(-1))
             self.active_speaker = speaker
             is_custom = True
         else:
-            self._restore_base_config()
             self.active_speaker = None
             is_custom = False
 
@@ -476,11 +517,17 @@ class MultiLoRAManager:
 
         return (speaker, is_custom)
 
+    @torch.no_grad()
     def _deactivate_internal(self):
         if not self.is_active:
             return
 
-        set_peft_model_state_dict(self._model, self._zero_weights)
+        if self._weight_bank is not None:
+            self._weight_bank.zero_()
+        else:
+            # PEFT variants may expose transformed tensors in their exported state.
+            zero_state = {k: torch.zeros_like(v, device="cpu") for k, v in self._adapter_targets.items()}
+            set_peft_model_state_dict(self._model, zero_state)
         self._restore_base_config()
         self.active_lora_id = None
         self.active_speaker = None
@@ -563,6 +610,62 @@ def _resolve_lora_paths(lora_name: str, epoch: int | None) -> tuple[Path, Path, 
     return MultiLoRAManager._resolve_lora_paths(lora_name, epoch)
 
 
+def _prepare_service_model(model, *, dtype, lora_name, lora_epoch, lora_speaker, enable_lora_all):
+    manager = None
+    speaker_name = None
+
+    if enable_lora_all:
+        manager = MultiLoRAManager(_LORA_ROOT, device, dtype)
+        discovered = manager.scan_and_catalog()
+
+        if not discovered:
+            print("[LoRA管理器] 无可用LoRA, 以voice_clone模式启动")
+        else:
+            manager.inject_template_and_load_all(model)
+
+            if lora_name and lora_name in manager.loras:
+                manager._activate_internal(lora_name, lora_speaker)
+            elif lora_speaker:
+                print(f"[LoRA管理器] 警告: 指定了--speaker但未指定--lora, 忽略speaker参数")
+
+        print("[LoRA管理器] 多LoRA动态切换已启用")
+    elif lora_name:
+        adapter_dir, config_patch_file, speaker_patch_file, available_speakers = \
+            _resolve_lora_paths(lora_name, lora_epoch)
+
+        print(f"[LoRA] 加载适配器: {adapter_dir}")
+        load_lora_adapter(model, adapter_dir)
+        model.eval()
+
+        if lora_speaker:
+            if lora_speaker not in available_speakers:
+                raise ValueError(f"说话人 '{lora_speaker}' 未找到. 可用: {available_speakers}")
+
+            config_patch = load_json(config_patch_file)
+            apply_config_patch(model, config_patch)
+            print(f"[LoRA] 配置已应用 (tts_model_type={model.tts_model_type})")
+
+            if _is_multi_speaker_patch(speaker_patch_file):
+                apply_single_speaker_from_multi(
+                    model, speaker_patch_file, config_patch, lora_speaker)
+                print(f"[LoRA] 已选择说话人: {lora_speaker}")
+            else:
+                apply_speaker_patch(model, speaker_patch_file)
+                print(f"[LoRA] 已加载说话人嵌入")
+
+            speaker_name = lora_speaker
+        else:
+            print(f"[LoRA] 仅注入 LoRA 权重 (保持 voice_clone 模式)")
+            print(f"[LoRA] 可用说话人: {available_speakers} (使用 --speaker 切换到自定义语音模式)")
+
+        print("[LoRA] CUDA Graph 将包含 LoRA 权重")
+
+    if model.talker.model.offload_text_embedding():
+        # Release the vocabulary's large idle allocator segment before serving requests.
+        torch.cuda.empty_cache()
+    return manager, speaker_name
+
+
 def load_model(model_path: str, dtype: torch.dtype, attn_implementation: str,
                lora_name: str = None, lora_epoch: int = None, lora_speaker: str = None,
                enable_lora_all: bool = False):
@@ -575,61 +678,26 @@ def load_model(model_path: str, dtype: torch.dtype, attn_implementation: str,
     from faster_qwen3_tts.predictor_graph import PredictorGraph
     from faster_qwen3_tts.talker_graph import TalkerGraph
 
+    adapter_state = (None, None)
+
+    def prepare(model):
+        nonlocal adapter_state
+        adapter_state = _prepare_service_model(
+            model, dtype=dtype, lora_name=lora_name, lora_epoch=lora_epoch,
+            lora_speaker=lora_speaker, enable_lora_all=enable_lora_all,
+        )
+
     print(f"加载基座模型: {model_path}")
     base_model = Qwen3TTSModel.from_pretrained(
         model_path,
         device_map=device,
         torch_dtype=dtype,
         attn_implementation=attn_implementation,
+        before_speech_tokenizer=prepare,
     )
 
-    if enable_lora_all:
-        lora_manager = MultiLoRAManager(_LORA_ROOT, device, dtype)
-        discovered = lora_manager.scan_and_catalog()
-
-        if not discovered:
-            print("[LoRA管理器] 无可用LoRA, 以voice_clone模式启动")
-        else:
-            lora_manager.inject_template_and_load_all(base_model.model)
-
-            if lora_name and lora_name in lora_manager.loras:
-                lora_manager._activate_internal(lora_name, lora_speaker)
-            elif lora_speaker:
-                print(f"[LoRA管理器] 警告: 指定了--speaker但未指定--lora, 忽略speaker参数")
-
-        print("[LoRA管理器] 多LoRA动态切换已启用")
-    elif lora_name:
-        adapter_dir, config_patch_file, speaker_patch_file, available_speakers = \
-            _resolve_lora_paths(lora_name, lora_epoch)
-
-        print(f"[LoRA] 加载适配器: {adapter_dir}")
-        load_lora_adapter(base_model.model, adapter_dir)
-        base_model.model.eval()
-
-        if lora_speaker:
-            if lora_speaker not in available_speakers:
-                raise ValueError(f"说话人 '{lora_speaker}' 未找到. 可用: {available_speakers}")
-
-            config_patch = load_json(config_patch_file)
-            apply_config_patch(base_model.model, config_patch)
-            print(f"[LoRA] 配置已应用 (tts_model_type={base_model.model.tts_model_type})")
-
-            if _is_multi_speaker_patch(speaker_patch_file):
-                apply_single_speaker_from_multi(
-                    base_model.model, speaker_patch_file, config_patch, lora_speaker)
-                print(f"[LoRA] 已选择说话人: {lora_speaker}")
-            else:
-                apply_speaker_patch(base_model.model, speaker_patch_file)
-                print(f"[LoRA] 已加载说话人嵌入")
-
-            _lora_speaker_name = lora_speaker
-        else:
-            print(f"[LoRA] 仅注入 LoRA 权重 (保持 voice_clone 模式)")
-            print(f"[LoRA] 可用说话人: {available_speakers} (使用 --speaker 切换到自定义语音模式)")
-
-        print("[LoRA] CUDA Graph 将包含 LoRA 权重")
-
     talker = base_model.model.talker
+    talker.prepare_cuda_graph_rms_norm()
     talker_config = base_model.model.config.talker_config
     predictor = talker.code_predictor
     pred_config = predictor.model.config
@@ -653,6 +721,7 @@ def load_model(model_path: str, dtype: torch.dtype, attn_implementation: str,
         dtype=dtype,
         max_seq_len=2048,
     )
+    lora_manager, _lora_speaker_name = adapter_state
     print("CUDA Graphs 初始化完成")
 
 
@@ -677,13 +746,13 @@ def _request_lora_switch(lora_id: str | None, speaker: str | None) -> str | None
     lora_id = lora_id.strip()
     if lora_id == "":
         if lora_manager.is_active:
-            lora_manager._deactivate_internal()
+            lora_manager.deactivate()
         return None
 
     if lora_manager.active_lora_id == lora_id and lora_manager.active_speaker == speaker:
         return speaker
 
-    _, is_custom = lora_manager._activate_internal(lora_id, speaker)
+    _, is_custom = lora_manager.activate(lora_id, speaker)
     return speaker if is_custom else None
 
 
@@ -786,19 +855,11 @@ def handle_control(command: str):
 
 
 def handle_change(path: str, text: str = None):
+    global default_refer
     if not path:
         return JSONResponse({"code": 400, "message": '缺少参数: "refer_wav_path"'}, status_code=400)
-    default_refer.path = path
-    default_refer.text = text if text and text.strip() else None
+    default_refer = DefaultRefer(path, text if text and text.strip() else None)
     return JSONResponse({"code": 0, "message": "Success"}, status_code=200)
-
-
-def _locked_stream_generate(lock, generator):
-    try:
-        yield from generator
-    finally:
-        if lock and lock.locked():
-            lock.release()
 
 
 def _stream_generate(
@@ -961,83 +1022,73 @@ def handle(
     _sm = sm if sm and sm.lower() in ("normal", "n") else stream_mode
     _mt = mt if mt and mt.lower() in ("wav", "ogg") else media_type
     _cs = chunk_size if chunk_size is not None else default_chunk_size
+    reference = default_refer
+    if not refer_wav_path and reference and reference.is_ready():
+        refer_wav_path = reference.path
+        prompt_text = prompt_text or reference.text
 
-    lock = lora_manager.lock if lora_manager else None
+    if lora_manager:
+        try:
+            _request_lora_switch(lora_id, speaker)
+        except ValueError as e:
+            return JSONResponse({"code": 400, "message": str(e)}, status_code=400)
 
-    try:
-        if lock:
-            lock.acquire()
-            try:
-                _request_lora_switch(lora_id, speaker)
-            except ValueError as e:
-                lock.release()
-                return JSONResponse({"code": 400, "message": str(e)}, status_code=400)
-            except Exception:
-                lock.release()
-                raise
+    if _sm in ("normal", "n"):
+        generator = _stream_generate(
+            text, text_language, refer_wav_path, prompt_text,
+            top_k, top_p, temperature, _mt, _cs,
+        )
+        return StreamingResponse(
+            generator, media_type="audio/ogg" if _mt == "ogg" else "audio/wav",
+        )
 
-        if _sm in ("normal", "n"):
-            generator = _stream_generate(
-                text, text_language, refer_wav_path, prompt_text,
-                top_k, top_p, temperature, _mt, _cs,
-            )
-            if lock:
-                generator = _locked_stream_generate(lock, generator)
-            return StreamingResponse(
-                generator,
-                media_type="audio/ogg" if _mt == "ogg" else "audio/wav",
-            )
+    punc = cut_punc if cut_punc is not None else default_cut_punc
+    texts = [t.strip() for t in cut_text(text, punc).split("\n") if t.strip() and not only_punc(t)]
+    if not texts:
+        texts = [text]
 
-        punc = cut_punc if cut_punc is not None else default_cut_punc
-        texts = [t.strip() for t in cut_text(text, punc).split("\n") if t.strip() and not only_punc(t)]
-        if not texts:
-            texts = [text]
-
-        all_audio = []
-        common_sr = None
+    wav_bytes = io.BytesIO()
+    with contextlib.ExitStack() as stack:
+        wav = None
         for t in texts:
             try:
-                audio, sr = do_tts(
-                    text=t,
-                    text_language=text_language,
-                    refer_wav_path=refer_wav_path,
-                    prompt_text=prompt_text,
-                    top_k=top_k,
-                    top_p=top_p,
-                    temperature=temperature,
-                )
-                all_audio.append(audio)
-                if common_sr is None:
-                    common_sr = sr
+                audio, sr = do_tts(t, text_language, refer_wav_path, prompt_text,
+                                   top_k, top_p, temperature)
             except Exception as e:
-                if lock:
-                    lock.release()
                 return JSONResponse({"code": 400, "message": str(e)}, status_code=400)
-
-        if lock:
-            lock.release()
-
-        combined = np.concatenate(all_audio) if len(all_audio) > 1 else all_audio[0]
-        wav_bytes = io.BytesIO()
-        sf.write(wav_bytes, combined, common_sr, format="WAV")
-        return StreamingResponse(
-            iter([wav_bytes.getvalue()]),
-            media_type="audio/wav",
-        )
-    except Exception:
-        if lock and lock.locked():
-            lock.release()
-        raise
+            if wav is None:
+                channels = 1 if audio.ndim == 1 else audio.shape[1]
+                wav = stack.enter_context(sf.SoundFile(wav_bytes, mode="w",
+                                                       samplerate=sr, channels=channels, format="WAV"))
+            wav.write(audio)
+    return Response(content=wav_bytes.getvalue(), media_type="audio/wav")
 
 
 # ---- FastAPI app ----
 app = FastAPI()
+_inference_lock = asyncio.Lock()
+
+
+class _SynthesisResponse(Response):
+    """Hold the shared CUDA graph and adapter state until audio generation finishes."""
+
+    def __init__(self, *args):
+        super().__init__()
+        self._args = args
+
+    async def __call__(self, scope, receive, send):
+        async with _inference_lock:
+            response = await run_in_threadpool(handle, *self._args)
+            if isinstance(response, StreamingResponse):
+                await response(scope, receive, send)
+                return
+        await response(scope, receive, send)
 
 
 @app.post("/")
 async def tts_endpoint_post(request: Request):
     json_post_raw = await request.json()
-    return handle(
+    return _SynthesisResponse(
         json_post_raw.get("refer_wav_path"),
         json_post_raw.get("prompt_text"),
         json_post_raw.get("text"),
@@ -1070,7 +1121,7 @@ async def tts_endpoint_get(
     lora_id: str = None,
     speaker: str = None,
 ):
-    return handle(
+    return _SynthesisResponse(
         refer_wav_path,
         prompt_text,
         text,
@@ -1129,9 +1180,11 @@ async def lora_list():
             "multi_speaker": info.is_multi_speaker,
         }
 
+    with lora_manager.lock:
+        active_lora_id, active_speaker = lora_manager.active_lora_id, lora_manager.active_speaker
     return JSONResponse({
-        "active_lora_id": lora_manager.active_lora_id,
-        "active_speaker": lora_manager.active_speaker,
+        "active_lora_id": active_lora_id,
+        "active_speaker": active_speaker,
         "loras": loras_info,
     }, status_code=200)
 
@@ -1139,15 +1192,14 @@ async def lora_list():
 @app.post("/lora/switch")
 async def lora_switch_post(request: Request):
     json_post_raw = await request.json()
-    return _handle_lora_switch(
-        json_post_raw.get("lora_id"),
-        json_post_raw.get("speaker"),
-    )
+    async with _inference_lock:
+        return _handle_lora_switch(json_post_raw.get("lora_id"), json_post_raw.get("speaker"))
 
 
 @app.get("/lora/switch")
 async def lora_switch_get(lora_id: str = None, speaker: str = None):
-    return _handle_lora_switch(lora_id, speaker)
+    async with _inference_lock:
+        return _handle_lora_switch(lora_id, speaker)
 
 
 def _handle_lora_switch(lora_id: str, speaker: str | None):
@@ -1171,12 +1223,14 @@ def _handle_lora_switch(lora_id: str, speaker: str | None):
 
 @app.post("/lora/unload")
 async def lora_unload_post():
-    return _handle_lora_unload()
+    async with _inference_lock:
+        return _handle_lora_unload()
 
 
 @app.get("/lora/unload")
 async def lora_unload_get():
-    return _handle_lora_unload()
+    async with _inference_lock:
+        return _handle_lora_unload()
 
 
 def _handle_lora_unload():
@@ -1206,7 +1260,7 @@ if __name__ == "__main__":
     parser.add_argument("--lora", type=str, default=None, help="LoRA适配器目录名 (相对于 ./lora/), 如 multi_5speakers")
     parser.add_argument("--lora-epoch", type=int, default=None, help="LoRA checkpoint epoch编号 (默认最大)")
     parser.add_argument("--speaker", type=str, default=None, help="多说话人LoRA中指定说话人名称")
-    parser.add_argument("--lora-all", dest="lora_all", action="store_true", default=False, help="加载./lora/下所有LoRA进显存, 启用API动态多LoRA切换")
+    parser.add_argument("--lora-all", dest="lora_all", action="store_true", default=False, help="预加载./lora/下所有LoRA到内存, 启用API动态多LoRA切换")
     args = parser.parse_args()
 
     device = args.device
