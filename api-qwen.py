@@ -675,6 +675,7 @@ def load_model(model_path: str, dtype: torch.dtype, attn_implementation: str,
         raise ValueError("CUDA graphs require CUDA device")
 
     from qwen_tts import Qwen3TTSModel
+    from qwen_tts.inference.talker_cache import with_growing_cache
     from faster_qwen3_tts.predictor_graph import PredictorGraph
     from faster_qwen3_tts.talker_graph import TalkerGraph
 
@@ -716,7 +717,7 @@ def load_model(model_path: str, dtype: torch.dtype, attn_implementation: str,
     tts_model = FasterQwen3TTS(
         base_model=base_model,
         predictor_graph=predictor_graph,
-        talker_graph=talker_graph,
+        talker_graph=with_growing_cache(talker_graph),
         device=device,
         dtype=dtype,
         max_seq_len=2048,

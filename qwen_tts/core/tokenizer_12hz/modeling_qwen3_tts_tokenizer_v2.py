@@ -45,6 +45,7 @@ from .configuration_qwen3_tts_tokenizer_v2 import (
     Qwen3TTSTokenizerV2Config,
     Qwen3TTSTokenizerV2DecoderConfig,
 )
+from .cuda_snake import snake_beta
 
 logger = logging.get_logger(__name__)
 
@@ -612,6 +613,9 @@ class SnakeBeta(nn.Module):
         beta = torch.exp(beta)
         inv_beta = 1.0 / (beta + self.no_div_by_zero)
         if not torch.is_grad_enabled() and alpha.dtype == beta.dtype:
+            fused = snake_beta(hidden_states, alpha, inv_beta)
+            if fused is not None:
+                return fused
             # Reuse a private waveform-sized buffer through the periodic branch.
             periodic = hidden_states * alpha
             return periodic.sin_().square_().mul_(inv_beta).add_(hidden_states)
@@ -897,6 +901,8 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
     def chunked_decode(self, codes, chunk_size=300, left_context_size=25):
         if 0 < codes.shape[-1] <= chunk_size:
             return self(codes)
+        preallocate = not torch.is_grad_enabled()
+        output = None
         wavs = []
         start_index = 0
         while start_index < codes.shape[-1]:
@@ -904,8 +910,16 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
             context_size = left_context_size if start_index - left_context_size > 0 else start_index
             codes_chunk = codes[..., start_index - context_size : end_index]
             wav_chunk = self(codes_chunk)
-            wavs.append(wav_chunk[..., context_size * self.total_upsample :])
+            samples = wav_chunk[..., context_size * self.total_upsample :]
+            if preallocate:
+                if output is None:
+                    output = wav_chunk.new_empty((*wav_chunk.shape[:-1], codes.shape[-1] * self.total_upsample))
+                output[..., start_index * self.total_upsample : end_index * self.total_upsample].copy_(samples)
+            else:
+                wavs.append(samples)
             start_index = end_index
+        if output is not None:
+            return output
         return torch.cat(wavs, dim=-1)
 
 
@@ -1027,7 +1041,7 @@ class Qwen3TTSTokenizerV2Model(Qwen3TTSTokenizerV2PreTrainedModel):
         audio_codes = torch.clamp(audio_codes, min=0)
         audio_values = self.decoder.chunked_decode(audio_codes.transpose(1, 2)).squeeze(1)
 
-        audio_values = [a[:l] for a, l in zip(audio_values, audio_lengths)]
+        audio_values = [a[:l] for a, l in zip(audio_values, audio_lengths.tolist())]
 
         if not return_dict:
             return (
