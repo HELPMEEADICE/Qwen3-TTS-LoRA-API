@@ -48,6 +48,7 @@ from .configuration_qwen3_tts import (Qwen3TTSConfig,
                                       Qwen3TTSSpeakerEncoderConfig,
                                       Qwen3TTSTalkerCodePredictorConfig,
                                       Qwen3TTSTalkerConfig)
+from .cuda_graph_pointwise import prepare_pointwise, rotate_queries_and_keys, silu_gate
 from .cuda_graph_rms_norm import normalize_during_capture, prepare_kernel
 
 logger = logging.get_logger(__name__)
@@ -680,7 +681,7 @@ def _merge_mrope_sections(embedding, mrope_section, interleaved):
     return torch.cat([section[i % 3] for i, section in enumerate(sections)], dim=-1)
 
 
-def apply_multimodal_rotary_pos_emb(q, k, cos, sin, mrope_section, mrope_interleaved=False, unsqueeze_dim=1):
+def apply_multimodal_rotary_pos_emb(q, k, cos, sin, mrope_section, mrope_interleaved=False, unsqueeze_dim=1, kernel=None):
     """Applies Rotary Position Embedding with Multimodal Sections to the query and key tensors (https://qwenlm.github.io/blog/qwen2-vl/).
 
     Explanation:
@@ -714,11 +715,13 @@ def apply_multimodal_rotary_pos_emb(q, k, cos, sin, mrope_section, mrope_interle
     """
     cos = _merge_mrope_sections(cos, mrope_section, mrope_interleaved)
     sin = _merge_mrope_sections(sin, mrope_section, mrope_interleaved)
-    return apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
+    return apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim, kernel=kernel)
 
 
 class Qwen3TTSTalkerAttention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper"""
+
+    _pointwise_kernel = None
 
     def __init__(self, config, layer_idx):
         super().__init__()
@@ -769,12 +772,15 @@ class Qwen3TTSTalkerAttention(nn.Module):
         value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
         cos, sin = position_embeddings
+        kernel = self._pointwise_kernel if not self.training else None
         if merged_position_embeddings is None:
             query_states, key_states = apply_multimodal_rotary_pos_emb(
-                query_states, key_states, cos, sin, self.rope_scaling["mrope_section"], self.rope_scaling["interleaved"]
+                query_states, key_states, cos, sin, self.rope_scaling["mrope_section"], self.rope_scaling["interleaved"],
+                kernel=kernel,
             )
         else:
-            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, *merged_position_embeddings)
+            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, *merged_position_embeddings,
+                                                            kernel=kernel)
 
         if past_key_values is not None:
             # sin and cos are specific to RoPE models; cache_position needed for the static cache
@@ -837,6 +843,8 @@ class Qwen3TTSTalkerCodePredictorOutputWithPast(ModelOutput):
 
 
 class Qwen3TTSTalkerTextMLP(nn.Module):
+    _pointwise_kernel = None
+
     def __init__(self, config, intermediate_size=None):
         super().__init__()
         self.config = config
@@ -848,11 +856,15 @@ class Qwen3TTSTalkerTextMLP(nn.Module):
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, x):
-        down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
-        return down_proj
+        if (self._pointwise_kernel is not None and not self.training and x.is_cuda
+                and torch.is_inference_mode_enabled() and torch.cuda.is_current_stream_capturing()):
+            gate, up = self.gate_proj(x), self.up_proj(x)
+            activated = silu_gate(self._pointwise_kernel, gate, up)
+            return self.down_proj(activated if activated is not None else self.act_fn(gate) * up)
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
 
-def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1, kernel=None):
     """Applies Rotary Position Embedding to the query and key tensors.
 
     Args:
@@ -872,6 +884,11 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     Returns:
         `tuple(torch.Tensor)` comprising of the query and key tensors rotated using the Rotary Position Embedding.
     """
+    if (kernel is not None and q.is_cuda and unsqueeze_dim == 1 and torch.is_inference_mode_enabled()
+            and torch.cuda.is_current_stream_capturing()):
+        rotated = rotate_queries_and_keys(kernel, q, k, cos, sin)
+        if rotated is not None:
+            return rotated
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
     q_embed = (q * cos) + (rotate_half(q) * sin)
@@ -881,6 +898,8 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
 
 class Qwen3TTSAttention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper"""
+
+    _pointwise_kernel = None
 
     def __init__(self, config: Qwen3TTSConfig, layer_idx: int):
         super().__init__()
@@ -927,7 +946,8 @@ class Qwen3TTSAttention(nn.Module):
         value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
         cos, sin = position_embeddings
-        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin,
+                                                        kernel=self._pointwise_kernel if not self.training else None)
 
         if past_key_values is not None:
             # sin and cos are specific to RoPE models; cache_position needed for the static cache
@@ -1627,6 +1647,15 @@ class Qwen3TTSTalkerForConditionalGeneration(Qwen3TTSTalkerTextPreTrainedModel, 
                     and layer.weight.dtype == torch.bfloat16 and layer.weight.numel() in (128, 1024, 2048)):
                 layer._graph_device = layer.weight.device
                 layer._graph_kernel = prepare_kernel(layer.weight.device)
+            if type(layer) in (Qwen3TTSAttention, Qwen3TTSTalkerAttention, Qwen3TTSTalkerTextMLP):
+                if type(layer) is Qwen3TTSTalkerTextMLP:
+                    if layer.config.hidden_act != "silu":
+                        continue
+                    weight = layer.down_proj.weight
+                else:
+                    weight = layer.q_norm.weight
+                if weight.is_cuda and weight.dtype == torch.bfloat16:
+                    layer._pointwise_kernel = prepare_pointwise(weight.device)
     
     def set_input_embeddings(self, value):
         self.model.embed_tokens = value
