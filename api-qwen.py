@@ -699,6 +699,9 @@ def load_model(model_path: str, dtype: torch.dtype, attn_implementation: str,
 
     talker = base_model.model.talker
     talker.prepare_cuda_graph_rms_norm()
+    speech_model = base_model.model.speech_tokenizer.model
+    if hasattr(speech_model, "prepare_decoder_for_inference"):
+        speech_model.prepare_decoder_for_inference()
     talker_config = base_model.model.config.talker_config
     predictor = talker.code_predictor
     pred_config = predictor.model.config

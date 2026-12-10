@@ -600,6 +600,21 @@ class SnakeBeta(nn.Module):
         self.beta = Parameter(torch.zeros(in_features) * alpha)
 
         self.no_div_by_zero = 0.000000001
+        self._inference_constants = None
+
+    def _activation_constants(self):
+        alpha = self.alpha.view(1, -1, 1).exp()
+        beta = self.beta.view(1, -1, 1).exp()
+        return alpha, 1.0 / (beta + self.no_div_by_zero)
+
+    def _parameter_signature(self):
+        return (self.alpha.data_ptr(), self.beta.data_ptr(), self.alpha._version, self.beta._version,
+                self.alpha.device, self.beta.device, self.alpha.dtype, self.beta.dtype, self.no_div_by_zero)
+
+    @torch.no_grad()
+    def prepare_inference_constants(self):
+        if not self.training and not (self.alpha.is_inference() or self.beta.is_inference()):
+            self._inference_constants = self._parameter_signature(), self._activation_constants()
 
     def forward(self, hidden_states):
         """
@@ -607,12 +622,15 @@ class SnakeBeta(nn.Module):
         Applies the function to the input elementwise.
         SnakeBeta ∶= x + 1/b * sin^2 (xa)
         """
-        alpha = self.alpha.unsqueeze(0).unsqueeze(-1)  # line up with x to [B, C, T]
-        beta = self.beta.unsqueeze(0).unsqueeze(-1)
-        alpha = torch.exp(alpha)
-        beta = torch.exp(beta)
-        inv_beta = 1.0 / (beta + self.no_div_by_zero)
-        if not torch.is_grad_enabled() and alpha.dtype == beta.dtype:
+        constants = self._inference_constants
+        if (constants is not None and not self.training and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+                and not (self.alpha.is_inference() or self.beta.is_inference())
+                and constants[0] == self._parameter_signature()):
+            alpha, inv_beta = constants[1]
+        else:
+            alpha, inv_beta = self._activation_constants()
+        if not torch.is_grad_enabled() and alpha.dtype == inv_beta.dtype:
             fused = snake_beta(hidden_states, alpha, inv_beta)
             if fused is not None:
                 return fused
@@ -969,6 +987,11 @@ class Qwen3TTSTokenizerV2Model(Qwen3TTSTokenizerV2PreTrainedModel):
         self.decoder = Qwen3TTSTokenizerV2Decoder._from_config(self.config.decoder_config)
 
         self.post_init()
+
+    def prepare_decoder_for_inference(self):
+        for activation in self.decoder.modules():
+            if isinstance(activation, SnakeBeta):
+                activation.prepare_inference_constants()
     
     def get_model_type(self):
         return self.config.model_type
@@ -1017,6 +1040,11 @@ class Qwen3TTSTokenizerV2Model(Qwen3TTSTokenizerV2PreTrainedModel):
 
         return Qwen3TTSTokenizerV2EncoderOutput(audio_codes)
 
+    def _decode_waveform_and_lengths(self, audio_codes):
+        audio_lengths = (audio_codes[..., 0] > -1).sum(1) * self.decode_upsample_rate
+        audio_values = self.decoder.chunked_decode(audio_codes.clamp(min=0).transpose(1, 2)).squeeze(1)
+        return audio_values, audio_lengths
+
     def decode(
         self,
         audio_codes: torch.Tensor,
@@ -1036,11 +1064,7 @@ class Qwen3TTSTokenizerV2Model(Qwen3TTSTokenizerV2PreTrainedModel):
 
         """
         return_dict = return_dict if return_dict is not None else self.config.return_dict
-        audio_lengths = (audio_codes[..., 0] > -1).sum(1) * self.decode_upsample_rate
-
-        audio_codes = torch.clamp(audio_codes, min=0)
-        audio_values = self.decoder.chunked_decode(audio_codes.transpose(1, 2)).squeeze(1)
-
+        audio_values, audio_lengths = self._decode_waveform_and_lengths(audio_codes)
         audio_values = [a[:l] for a, l in zip(audio_values, audio_lengths.tolist())]
 
         if not return_dict:

@@ -276,10 +276,14 @@ class Qwen3TTSModel:
         return f"<|im_start|>user\n{instruct}<|im_end|>\n"
 
     def _tokenize_texts(self, texts: List[str]) -> List[torch.Tensor]:
+        embedding = self.model.talker.get_text_embeddings()
+        # The API's offloaded table gathers rows on the CPU. Keep prompt IDs
+        # there in this mode to avoid a CUDA round trip for each prompt slice.
+        device = embedding.weight.device if getattr(embedding, "uses_host_lookup", False) else self.device
         input_ids = []
         for text in texts:
             input = self.processor(text=text, return_tensors="pt", padding=True)
-            input_id = input["input_ids"].to(self.device)
+            input_id = input["input_ids"].to(device)
             input_id = input_id.unsqueeze(0) if input_id.dim() == 1 else input_id
             input_ids.append(input_id)
         return input_ids
