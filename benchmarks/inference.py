@@ -84,11 +84,14 @@ def main():
         torch.cuda.reset_peak_memory_stats()
         start = perf_counter()
         first_ms = None
+        first_chunk = None
         if stream:
             chunks = []
-            for audio, sr, _ in method(**kwargs):
+            for audio, sr, timing in method(**kwargs):
                 if first_ms is None:
                     first_ms = (perf_counter() - start) * 1000
+                    first_chunk = dict(samples=len(audio), prefill_ms=timing.get("prefill_ms"),
+                                       decode_ms=timing.get("decode_ms"))
                 chunks.append(audio)
             audio = np.concatenate(chunks)
         else:
@@ -102,6 +105,8 @@ def main():
                       audio_seconds=len(audio) / sr, samples=len(audio), sample_rate=sr,
                       rtf=elapsed * sr / len(audio),
                       sha256=hashlib.sha256(audio.tobytes()).hexdigest(), **memory())
+        if first_chunk is not None:
+            result["first_chunk"] = first_chunk
         log["requests"].append(result)
         print(json.dumps(result), flush=True)
         return audio, sr

@@ -355,6 +355,14 @@ class Qwen3TTSTokenizer:
                 wav_tensors = dec.audio_values
 
             elif model_type == "qwen3_tts_tokenizer_12hz":
+                if (type(self.model) is Qwen3TTSTokenizerV2Model
+                        and audio_codes_padded.is_cuda and audio_codes_padded.shape[0] == 1):
+                    # Queue both transfers on the same stream. The audio copy
+                    # also waits for the length, avoiding a separate sync.
+                    audio, lengths = self.model._decode_waveform_and_lengths(audio_codes_padded)
+                    lengths = lengths.to("cpu", non_blocking=True)
+                    wave = audio[0].float().cpu().numpy()
+                    return [wave[:int(lengths[0])]], int(self.model.get_output_sample_rate())
                 dec = self.model.decode(audio_codes_padded, return_dict=True)
                 wav_tensors = dec.audio_values
 

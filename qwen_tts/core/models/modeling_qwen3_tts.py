@@ -1446,12 +1446,17 @@ class Qwen3TTSTalkerDecoderLayer(GradientCheckpointingLayer):
 class _PromptTextEmbedding(nn.Embedding):
     """Optionally gather prompt rows on the host before transferring them to the talker."""
 
-    host_lookup = False
+    host_lookup_target = None
+
+    @property
+    def uses_host_lookup(self):
+        return self.host_lookup_target is not None and self.weight.device.type == "cpu"
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        if self.host_lookup and self.weight.device.type == "cpu" and input.device.type == "cuda":
+        if self.uses_host_lookup and input.device.type in ("cpu", "cuda"):
+            target = input.device if input.is_cuda else self.host_lookup_target
             rows = super().forward(input.cpu())
-            return rows.to(input.device, non_blocking=True)
+            return rows.to(target, non_blocking=True)
         return super().forward(input)
 
 
@@ -1486,8 +1491,9 @@ class Qwen3TTSTalkerModel(Qwen3TTSTalkerTextPreTrainedModel):
         embedding = self.text_embedding
         if (type(embedding) is _PromptTextEmbedding and embedding.weight.device.type == "cuda"
                 and not self.training and not hasattr(embedding, "_hf_hook")):
+            target = embedding.weight.device
             embedding.cpu()
-            embedding.host_lookup = True
+            embedding.host_lookup_target = target
             return True
         return False
 
@@ -2049,9 +2055,12 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin)
         non_streaming_mode: bool,
     ):
         # text embed (ref id + text id + eos) 1 T1 D
+        embedding = self.talker.get_text_embeddings()
+        if getattr(embedding, "uses_host_lookup", False):
+            # Cached reference prompts can already hold CUDA token IDs.
+            ref_id, text_id = ref_id.cpu(), text_id.cpu()
         text_embed = self.talker.text_projection(
-            self.talker.get_text_embeddings()(torch.cat([ref_id, text_id], 
-                                                            dim=-1)))
+            embedding(torch.cat([ref_id, text_id], dim=-1)))
         text_embed = torch.cat([text_embed, tts_eos_embed], dim=1)
         # codec embed (codec bos + codec) 1 T2 D
         codec_embed = []
